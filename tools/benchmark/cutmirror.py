@@ -39,6 +39,30 @@ CUT_MATCH_FRAMES = 1
 CUT_MATCH_RATIO = 0.80
 CUT_ACTIVE_COST = 0.08
 CUT_FAILED_STRONG, CUT_FAILED_WEAK = 0.80, 0.20
+
+# Frames of clearance a strong-arm fire needs from the previous accepted reset
+# (src/SceneCut.h kStrongCutRefractoryFrames). ``since_cut < N`` withholds while the last
+# reset is less than N frames back, so 2 withholds exactly the frame immediately after an
+# accepted reset and 1 disables the rule (since_cut is never below 1). The shipped binary
+# before this change is 1; cutlab passes both so the two runs differ in nothing else.
+STRONG_REFRACTORY_FRAMES = 2
+
+# --- the similar-shot arm (src/SceneCut.h kSimilarCutFailedFraction) ------------------
+# A cut between two shots that share a luma histogram is exactly the pair the residual
+# family cannot see: the residual sits under the strong arm and the histogram gate vetoes
+# the weak one. What separates it from a pan is *where* the mismatch is - after alignment
+# a cut fails everywhere and a pan fails only at edges and occlusions - so the arm reads
+# the same failed-cell fraction as the candidate above, but only where the histogram says
+# "same scene", which is the regime the residual family has already given up on.
+SIMILAR_CUT_FAILED_FRACTION = 0.45
+# Measured on the labelled corpus: the three `cuts-similar` cuts read failed 0.59-0.67 and
+# structure -0.31..-0.49, while the worst high-overlap frame that is NOT a cut (inside
+# `cuts-motion`, which is pans around hard cuts) reads failed 0.190 and structure +0.686.
+# Both tests are required rather than either alone, because they fail on different things:
+# a scale or rotation change defeats the translation-only global search and drives
+# structure down without failing the local block match, and a large occluder fails cells
+# without decorrelating the frame.
+SIMILAR_CUT_STRUCTURE_MAX = 0.0
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32) / 255
 
 GLOBAL_RADIUS = 7
@@ -111,6 +135,32 @@ def histogram_overlap(cur: np.ndarray, prev: np.ndarray) -> float:
     return float(np.minimum(*counts).sum() / cur.size)
 
 
+def structure_correlation(cur: np.ndarray, prev: np.ndarray, gx: int, gy: int) -> float:
+    """Normalized cross-correlation of the two cell grids after the global shift.
+
+    Invariant to gain and offset, which is what a flash and an exposure step change: the
+    two frames stay the same picture, only brighter, so the correlation stays high while
+    both the luma residual and the histogram distance read "different scene". A real cut
+    decorrelates whatever its exposure, so this is the one piece of evidence that
+    separates the two - `histogram_overlap` cannot, because it is a distribution and a
+    gain moves the distribution.
+
+    Returns 1.0 when the overlap is too small to measure or a frame is flat: an
+    unmeasurable pair is not evidence of a cut, and the residual arm still has to fire.
+    """
+    gh, gw = cur.shape
+    ys = np.arange(max(0, -gy), min(gh, gh - gy))
+    xs = np.arange(max(0, -gx), min(gw, gw - gx))
+    if ys.size < 4 or xs.size < 4:
+        return 1.0
+    a = cur[np.ix_(ys, xs)].astype(np.float64)
+    b = prev[np.ix_(ys + gy, xs + gx)].astype(np.float64)
+    a -= a.mean()
+    b -= b.mean()
+    denominator = math.sqrt(float((a * a).sum()) * float((b * b).sum()))
+    return 1.0 if denominator < 1e-9 else float((a * b).sum() / denominator)
+
+
 def _patch_cost(cur: np.ndarray, prev: np.ndarray, ys: np.ndarray, xs: np.ndarray,
                 dy: int, dx: int, penalty: float) -> np.ndarray:
     """PatchSadCost over a whole lattice at once: mean |dY| of the valid 3x3 taps, plus penalty.
@@ -165,11 +215,29 @@ def failed_fraction(best: np.ndarray, zero: np.ndarray,
     return float(((zero > floor) & (best > ratio * zero)).mean())
 
 
+def failed_fraction_active(best: np.ndarray, zero: np.ndarray,
+                           ratio: float = CUT_MATCH_RATIO, floor: float = CUT_ACTIVE_COST) -> float:
+    """The same fraction over cells that had something to explain, and the shipped one.
+
+    ``src/TemporalGuides.cpp`` divides by the active cells, not by the whole lattice,
+    because the question the arm asks is "of the content that exists here, did it
+    correspond?" - and a frame that is mostly flat would otherwise dilute its way under
+    any threshold, which is exactly the dark-shot cut this arm exists to see. Kept beside
+    the all-cells form above because that one is what the survey candidate's quoted
+    numbers in docs/BENCHMARK.md were measured with; the two differ by one term and a
+    reader should be able to see it.
+    """
+    active = zero > floor
+    if not active.any():
+        return 0.0
+    return float(((best > ratio * zero) & active).sum() / active.sum())
+
+
 def pair_features(cur: np.ndarray, prev: np.ndarray, cells: bool = False) -> dict:
     """Everything either criterion reads from one consecutive pair of cell grids."""
     residual, gx, gy = global_search(cur, prev)
     feature = dict(residual=residual, histogram_overlap=histogram_overlap(cur, prev),
-                   global_x=gx, global_y=gy)
+                   global_x=gx, global_y=gy, structure=structure_correlation(cur, prev, gx, gy))
     if cells:
         feature["cell_best"], feature["cell_zero"] = cell_match_costs(cur, prev, gx, gy)
     return feature
@@ -264,6 +332,62 @@ class NeverCriterion(Criterion):
         return self.NONE
 
 
+class SimilarCutCriterion(Criterion):
+    """The shipped residual family with the two arms its evidence cannot express.
+
+    * structure veto - a weak-arm pair whose grids still correlate at ``structure`` is the
+      same picture under a different exposure, so no reset (the flash case).
+    * similar-shot arm - a pair the histogram gate rejects as "same scene" while it is
+      decorrelated both globally (structure below ``structure_floor``) and locally (most
+      cells failed to match) is a cut between two shots that look alike, which is the
+      ``cuts-similar`` case. It enters at ``weak`` strength so the debounce and the
+      strong refractory still apply.
+    """
+
+    name = "residual+similar"
+    needs_cells = True
+
+    def __init__(self, strong: float = CUT_RESIDUAL_STRONG, weak: float = CUT_RESIDUAL_WEAK,
+                 overlap: float = CUT_HISTOGRAM_OVERLAP,
+                 similar: float = SIMILAR_CUT_FAILED_FRACTION,
+                 structure_veto: float = 0.90,
+                 structure_floor: float = SIMILAR_CUT_STRUCTURE_MAX,
+                 ratio: float = CUT_MATCH_RATIO, floor: float = CUT_ACTIVE_COST):
+        self.strong, self.weak, self.overlap = strong, weak, overlap
+        self.similar, self.structure = similar, structure_veto
+        self.structure_floor = structure_floor
+        self.ratio, self.floor = ratio, floor
+
+    def __str__(self) -> str:
+        return (f"residual>{self.strong:g} | residual>{self.weak:g} & overlap<{self.overlap:g} "
+                f"& structure<{self.structure:g} | overlap>={self.overlap:g} "
+                f"& failed>{self.similar:g} & structure<{self.structure_floor:g}")
+
+    def score(self, feature: dict) -> float:
+        key = ("failed_active", self.ratio, self.floor)
+        value = feature.get(key)
+        if value is None:
+            value = feature[key] = failed_fraction_active(feature["cell_best"], feature["cell_zero"],
+                                                          self.ratio, self.floor)
+        return value
+
+    def classify(self, feature: dict) -> int:
+        residual = feature["residual"]
+        if residual > self.strong:
+            return self.STRONG
+        if residual <= self.weak:
+            return self.NONE
+        if feature["histogram_overlap"] < self.overlap:
+            # Different luma distribution: the residual already decided. Only the
+            # exposure-invariant test may take it back.
+            return self.NONE if feature["structure"] >= self.structure else self.WEAK
+        # Same distribution, so the histogram abstains. Ask whether the frames still
+        # correspond at all, on both scales.
+        if self.score(feature) > self.similar and feature["structure"] < self.structure_floor:
+            return self.WEAK
+        return self.NONE
+
+
 def ladder_criterion(rung: str) -> Criterion:
     thresholds = LADDER[rung]
     return NeverCriterion() if thresholds is None else ResidualCriterion(*thresholds)
@@ -284,9 +408,11 @@ class CutRun:
     """
 
     def __init__(self, fps: float, criterion: Criterion | None = None,
-                 seconds_between_cuts: float = MIN_SECONDS_BETWEEN_CUTS):
+                 seconds_between_cuts: float = MIN_SECONDS_BETWEEN_CUTS,
+                 strong_refractory: int = STRONG_REFRACTORY_FRAMES):
         self.criterion = criterion or ResidualCriterion()
         self.min_frames = min_frames_between_cuts(fps, seconds_between_cuts)
+        self.strong_refractory = strong_refractory
         self.since_cut, self.accepted_any = 0, False
         self.cuts: list[int] = []
         self.suppressed: list[int] = []
@@ -297,9 +423,16 @@ class CutRun:
         strength = self.criterion.classify(feature)
         if strength == Criterion.NONE:
             return strength
-        withheld = strength == Criterion.WEAK and self.accepted_any and self.since_cut < self.min_frames
+        # The strong arm is never withheld for being close to an earlier cut - a decisive
+        # discontinuity must fire - except on the very frame after an accepted reset, where
+        # a second wipe adds a second forced current frame and nothing else (the frame-91
+        # step inside cuts-motion). One frame is the whole rule: a shot one frame long does
+        # not exist, and a longer refractory would start withholding real cuts.
+        window = self.min_frames if strength == Criterion.WEAK else self.strong_refractory
+        withheld = self.accepted_any and self.since_cut < window
         self.evidence.append(dict(frame=index, residual=feature["residual"],
                                   histogram_overlap=feature["histogram_overlap"],
+                                  structure=feature["structure"],
                                   score=self.criterion.score(feature),
                                   arm=Criterion.ARMS[strength], suppressed=withheld))
         if withheld:

@@ -33,8 +33,9 @@ struct SceneCutAccounting {
 struct GuideFrame {
     // Compact analysis grid consumed by a GPU expansion pass:
     // R = motion X, G = motion Y (current -> previous, already in DLSS input pixels)
-    // B = depth proxy [0,1], A unused (kept only so the texture stays RGBA32F,
-    // which is the widest 32-bit float format with guaranteed bilinear filtering).
+    // B = depth proxy [0,1], A = reprojection SAD used by the optional FSR
+    // reactive mask (kept in RGBA32F, the widest 32-bit float format with
+    // guaranteed bilinear filtering).
     std::vector<float> guideGridRGBA32F;
     uint32_t gridW = 0;
     uint32_t gridH = 0;
@@ -57,6 +58,13 @@ struct GuideFrame {
     bool sceneCutSuppressed = false;
     float sceneCutResidual = 0.0f;
     float sceneCutHistogramOverlap = 1.0f;
+    // The two pieces of evidence the residual and the histogram cannot express
+    // (SceneCut.h): the share of cells whose match failed, and the exposure-invariant
+    // correlation of the two grids after the global shift. Reported for every measured
+    // pair, so a decision taken by either new arm is inspectable in the log, and 1.0 /
+    // 0.0 on an unmeasured pair (no history, or a grid too small to correlate).
+    float sceneCutFailedFraction = 0.0f;
+    float sceneCutStructure = 1.0f;
     // Log-average linear luminance of this frame's analysis grid (ExposurePolicy.h):
     // what a supplied exposure is metered from, read off the same cells the scene-cut
     // test used. Filled for every frame, reset or not.
@@ -100,7 +108,9 @@ public:
     // reset is declared.
     // A cut whose evidence is only Histogram-strength is withheld when fewer
     // than MinFramesBetweenCuts(targetFps) frames have passed since the last
-    // accepted cut; `out.sceneCut*` reports every decision either way.
+    // accepted cut, and a Residual-strength one only on the single frame after
+    // such a cut (SceneCut.h kStrongCutRefractoryFrames); `out.sceneCut*`
+    // reports every decision either way.
     // `pixelBytes` is the size of the buffer `pixels` points at. It is required
     // and it is checked against what `layout` and the source geometry imply,
     // because `layout` defaults to Bgra and a caller that forgets it for an
@@ -134,11 +144,17 @@ private:
     // Confidence is per grid cell in [0,1]: 0 means the cell was rejected and carries no
     // motion, higher values mean the winning displacement both beat standing still by a
     // margin and was a distinct minimum of the SAD landscape.
+    // `failedFraction` comes out of the same cell loop as the vectors: the share of cells
+    // whose standing-still cost was significant and whose best displacement still did not
+    // come in under kCellMatchRatio of it. It is SceneCut.h's "did correspondence fail
+    // everywhere" evidence, and it is free here because the loop already computes both
+    // costs and throws the standing-still one away.
     void EstimateFlow(const std::vector<float>& cur, const std::vector<float>& prev,
                       uint32_t gw, uint32_t gh,
                       std::vector<float>& flowX, std::vector<float>& flowY,
-                      std::vector<float>& confidence,
-                      float& globalX, float& globalY, float& globalCost) const;
+                      std::vector<float>& confidence, std::vector<float>& reactive,
+                      float& globalX, float& globalY, float& globalCost,
+                      float& failedFraction);
     void MedianFlow(std::vector<float>& x, std::vector<float>& y,
                     const std::vector<float>& confidence,
                     uint32_t gw, uint32_t gh) const;
@@ -153,7 +169,12 @@ private:
     std::vector<float> m_lastLuma;   // most recently evaluated frame
     std::vector<float> m_prevDepth;
     // Per-call scratch for Generate, kept only for its capacity; see Generate.
-    std::vector<float> m_curLuma, m_flowX, m_flowY, m_confidence, m_depthGrid;
+    std::vector<float> m_curLuma, m_flowX, m_flowY, m_confidence, m_reactiveGrid, m_depthGrid;
+    // Two counters per lattice row (active, failed) for EstimateFlow's failure fraction.
+    // Per-row slots rather than one shared counter, so the parallel row ranges write
+    // disjoint memory and the total is a serial sum - the same determinism argument the
+    // flow solve itself rests on.
+    std::vector<uint32_t> m_cellTally;
     uint32_t m_gridW = 0, m_gridH = 0;
     bool m_havePrev = false;
     bool m_firstFrame = true;

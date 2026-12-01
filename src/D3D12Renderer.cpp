@@ -14,6 +14,8 @@
 #include "Utf8Text.h"
 #include "Log.h"
 #include "NvofResolveShader.h"
+#include "SourceDenoiseShader.h"
+#include "PostStabilizeShader.h"
 #include "TemporalStabilityShader.h"
 #include "RuntimePolicy.h"
 #include "GpuPreference.h"
@@ -925,7 +927,27 @@ float4 PSDepth(V i):SV_Target{float d=saturate(T.SampleLevel(S,i.uv,0).r);d=pow(
     // Depth comes directly from compact-guide B and is written through SV_Depth into
     // the exact typeless/D32 resource that NGX receives later in the frame.
     float PSWriteDepth(V i):SV_Depth{return saturate(T.SampleLevel(S,i.uv,0).b);}
+    // Motion guide expansion. NOTE (measured 2026-11-30): this pass is NOT what the
+    // shipped player's upscaler consumes. With DLSS_VIDEO_MOTION_FLOW=ffx the FidelityFX
+    // compute pass writes the R16G16 field itself and overwrites this one; dumping the
+    // field with DLSS5_GUIDE_EDGE_AWARE on and off gives byte-identical frames. The
+    // bilinear-in-cell-width smear this function could otherwise be blamed for is
+    // therefore an artifact of the CPU-estimator path only (export, fallback).
+    // An edge-aware variant of THIS expansion was implemented and reverted: it is a
+    // byte-for-byte no-op on the path users actually run. The pass that does write the
+    // shipped field is PSNvofMotion in NvofResolveShader.h; a colour-guided expansion
+    // there was live but measured no net gain, so it too stays default-off (see
+    // docs/BENCHMARK.md, "The resolve pass the upscaler does read").
     float2 PSExpandGuides(V i):SV_Target{return T.SampleLevel(S,i.uv,0).xy;}
+    // The compact guide grid's A channel is the block matcher's reprojection
+    // SAD. FSR reads an R8 reactive mask where 1 means "trust this frame, not
+    // history", so a thresholded SAD is the right signal; bilinear sampling
+    // mirrors the motion expansion and keeps block edges soft.
+    float PSExpandReactive(V i):SV_Target{
+        float raw=saturate(T.SampleLevel(S,i.uv,0).a);
+        float r=saturate((raw-Reserved0.x)*Reserved0.y)*Misc.x;
+        return float4(saturate(r),0,0,1);
+    }
 )";
 
 bool D3D12Renderer::CompileSourceNv12(SourceNv12Conversion conversion,ComPtr<ID3DBlob>& blob)
@@ -953,10 +975,14 @@ bool D3D12Renderer::CompileSourceNv12(SourceNv12Conversion conversion,ComPtr<ID3
 }
 
 bool D3D12Renderer::CreatePipelines(){
-    UINT flags=D3DCOMPILE_OPTIMIZATION_LEVEL3;ComPtr<ID3DBlob>vs,convert,present,motion,depth,depthWrite,expand,err;
+    UINT flags=D3DCOMPILE_OPTIMIZATION_LEVEL3;ComPtr<ID3DBlob>vs,convert,present,motion,depth,depthWrite,expand,reactive,err;
     ComPtr<ID3DBlob>captureLuma,captureChroma,sourceNv12,presentScaled,captureDithered,convertDebanded;
     auto C=[&](const char*entry,const char*target,ComPtr<ID3DBlob>&out)->bool{err.Reset();HRESULT hr=D3DCompile(kPresentHlsl,sizeof(kPresentHlsl)-1,nullptr,nullptr,nullptr,entry,target,flags,0,&out,&err);if(FAILED(hr)){if(err)LOG((char*)err->GetBufferPointer());return false;}return true;};
-    if(!C("VS","vs_5_1",vs)||!C("PSConvert","ps_5_1",convert)||!C("PSPresent","ps_5_1",present)||!C("PSMotion","ps_5_1",motion)||!C("PSDepth","ps_5_1",depth)||!C("PSWriteDepth","ps_5_1",depthWrite)||!C("PSExpandGuides","ps_5_1",expand)||
+    // The edge-aware expansion is a second program, not a branch in the first: the
+    // A/B arm has to be a different draw, and a shader with a runtime switch would pay
+    // the cell loads in both arms. Read once, here, because it decides which PSO this
+    // renderer ever uses.
+    if(!C("VS","vs_5_1",vs)||!C("PSConvert","ps_5_1",convert)||!C("PSPresent","ps_5_1",present)||!C("PSMotion","ps_5_1",motion)||!C("PSDepth","ps_5_1",depth)||!C("PSWriteDepth","ps_5_1",depthWrite)||!C("PSExpandGuides","ps_5_1",expand)||!C("PSExpandReactive","ps_5_1",reactive)||
        !C("PSCaptureLuma","ps_5_1",captureLuma)||!C("PSCaptureChroma","ps_5_1",captureChroma))return false;
     // The dithered captures replace the plain ones outright: a renderer captures one way
     // for its whole life, and the choice is part of the render's cache key.
@@ -1072,6 +1098,48 @@ bool D3D12Renderer::CreatePipelines(){
     p.PS={depth->GetBufferPointer(),depth->GetBufferSize()};if(!HR(m_device->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&m_psoDepthDebug)),"Create depth debug PSO"))return false;
     p.PS={expand->GetBufferPointer(),expand->GetBufferSize()};p.NumRenderTargets=1;p.RTVFormats[0]=DXGI_FORMAT_R16G16_FLOAT;
     if(!HR(m_device->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&m_psoExpandGuides)),"Create GPU guide expansion PSO"))return false;
+    p.PS={reactive->GetBufferPointer(),reactive->GetBufferSize()};p.RTVFormats[0]=DXGI_FORMAT_R8_UNORM;
+    if(!HR(m_device->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&m_psoExpandReactive)),"Create reactive mask expansion PSO"))return false;
+    // The dark-region filter on the upscaler's colour input (SourceDenoiseShader.h).
+    // Its program is not in kPresentHlsl: that text is what the cache capture runs,
+    // so its bytecode is part of every cached render on disk, and an arm that can be
+    // switched off from the environment has no business in it. Compiled here, beside
+    // the PSO it belongs to, and the shared VS is put back afterwards because the
+    // depth-write PSO below reuses it.
+    {
+        ComPtr<ID3DBlob> denoiseVs,denoisePs,denoiseErr;
+        auto CD=[&](const char*entry,const char*target,ComPtr<ID3DBlob>&out)->bool{
+            denoiseErr.Reset();
+            const HRESULT hr=D3DCompile(kSourceDenoiseHlsl,sizeof(kSourceDenoiseHlsl)-1,"source-denoise",
+                                        nullptr,nullptr,entry,target,flags,0,&out,&denoiseErr);
+            if(FAILED(hr)){if(denoiseErr)LOG((char*)denoiseErr->GetBufferPointer());return false;}
+            return true;
+        };
+        if(!CD("VS","vs_5_1",denoiseVs)||!CD("PS","ps_5_1",denoisePs))return false;
+        const D3D12_SHADER_BYTECODE sharedVs=p.VS;
+        p.VS={denoiseVs->GetBufferPointer(),denoiseVs->GetBufferSize()};
+        p.PS={denoisePs->GetBufferPointer(),denoisePs->GetBufferSize()};
+        p.NumRenderTargets=1;p.RTVFormats[0]=DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if(!HR(m_device->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&m_psoSourceDenoise)),"Create source denoise PSO"))return false;
+        p.VS=sharedVs;
+    }
+    {
+        ComPtr<ID3DBlob> stabVs,stabPs,stabErr;
+        auto CS=[&](const char*entry,const char*target,ComPtr<ID3DBlob>&out)->bool{
+            stabErr.Reset();
+            const HRESULT hr=D3DCompile(kPostStabilizeHlsl,sizeof(kPostStabilizeHlsl)-1,"post-stabilize",
+                                        nullptr,nullptr,entry,target,flags,0,&out,&stabErr);
+            if(FAILED(hr)){if(stabErr)LOG((char*)stabErr->GetBufferPointer());return false;}
+            return true;
+        };
+        if(!CS("VS","vs_5_1",stabVs)||!CS("PS","ps_5_1",stabPs))return false;
+        const D3D12_SHADER_BYTECODE sharedVs=p.VS;
+        p.VS={stabVs->GetBufferPointer(),stabVs->GetBufferSize()};
+        p.PS={stabPs->GetBufferPointer(),stabPs->GetBufferSize()};
+        p.NumRenderTargets=1;p.RTVFormats[0]=DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if(!HR(m_device->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&m_psoPostStabilize)),"Create post-stabilize PSO"))return false;
+        p.VS=sharedVs;
+    }
     p.PS={depthWrite->GetBufferPointer(),depthWrite->GetBufferSize()};
     p.NumRenderTargets=0;p.RTVFormats[0]=DXGI_FORMAT_UNKNOWN;p.DSVFormat=DXGI_FORMAT_D32_FLOAT;
     p.DepthStencilState.DepthEnable=TRUE;p.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;p.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_ALWAYS;p.DepthStencilState.StencilEnable=FALSE;
@@ -1159,6 +1227,12 @@ bool D3D12Renderer::CreateVideoResources(){
     // The decoded texture is a render target only when the NV12 conversion draws into it.
     auto src=Tex2D(DXGI_FORMAT_B8G8R8A8_UNORM,m_sourceW,m_sourceH,nv12Source?D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET:D3D12_RESOURCE_FLAG_NONE);if(!HR(m_device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&src,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&m_decodedTexture)),"Create decoded texture"))return false;
     m_decodedTexture->SetName(L"Video_Decoded_BGRA_sRGB");
+    // The previous frame, same desc, never rendered into: the residual-scored
+    // resolve needs the pair the FFX estimator was handed, and that estimator
+    // keeps its own copy internally without handing it back. Copy source only.
+    if(!HR(m_device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&src,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&m_prevDecodedTexture)),"Create previous decoded texture"))return false;
+    m_prevDecodedTexture->SetName(L"Video_Decoded_Previous_BGRA_sRGB");
+    m_prevDecodedValid=false;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Texture2D.MipLevels=1;
     srv.Format=DXGI_FORMAT_B8G8R8A8_UNORM;m_device->CreateShaderResourceView(m_decodedTexture.Get(),&srv,SRVCPU(0));
     // The BGRA footprint is computed even for an NV12 source: the comparison reference
@@ -1209,8 +1283,26 @@ bool D3D12Renderer::CreateVideoResources(){
     if(!HR(m_device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&col,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&m_dlssColor)),"Create DLSS color"))return false;m_dlssColor->SetName(L"DLSS_Color_Input_Linear_FP16");m_device->CreateRenderTargetView(m_dlssColor.Get(),nullptr,RTV(FrameCount));
     srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;m_device->CreateShaderResourceView(m_dlssColor.Get(),&srv,SRVCPU(4));
 
+    // The dark-region edge-preserving filter's output (SourceDenoiseShader.h). Same
+    // size and format as the colour it filters, because FSR 4 reads it in place of
+    // m_dlssColor when the arm is on; the shipped path never allocates a use for it,
+    // so the cost of this resource is one render-size FP16 image and nothing else.
+    auto den=Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT,m_renderW,m_renderH,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    if(!HR(m_device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&den,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&m_denoiseColor)),"Create denoised colour"))return false;
+    m_denoiseColor->SetName(L"DLSS_Color_Input_Denoised_FP16");
+    m_device->CreateRenderTargetView(m_denoiseColor.Get(),nullptr,RTV(SourceDenoiseRTV));
+    m_device->CreateShaderResourceView(m_denoiseColor.Get(),&srv,SRVCPU(SourceDenoiseSRV));
+
     auto mot=Tex2D(DXGI_FORMAT_R16G16_FLOAT,m_renderW,m_renderH,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);if(!HR(m_device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&mot,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&m_motion)),"Create motion guide"))return false;
     m_motion->SetName(L"DLSS_MotionVectors_CurrentToPrevious_RG16F");srv.Format=DXGI_FORMAT_R16G16_FLOAT;m_device->CreateShaderResourceView(m_motion.Get(),&srv,SRVCPU(2));m_device->CreateRenderTargetView(m_motion.Get(),nullptr,RTV(FrameCount+1));
+
+    // Optional FSR reactive input. Written in full by one expansion draw on any
+    // frame that binds it; no clear is needed, and the unbound arm never reads
+    // it. R8 matches FFX's reactive-mask contract, and keeping it at render
+    // size means the dispatch needs no extra format or scale conversion.
+    auto react=Tex2D(DXGI_FORMAT_R8_UNORM,m_renderW,m_renderH,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    if(!HR(m_device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&react,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&m_reactive)),"Create reactive mask"))return false;
+    m_reactive->SetName(L"FSR4_ReactiveMask_InverseConfidence_R8");srv.Format=DXGI_FORMAT_R8_UNORM;m_device->CreateShaderResourceView(m_reactive.Get(),&srv,SRVCPU(ReactiveSRV));m_device->CreateRenderTargetView(m_reactive.Get(),nullptr,RTV(ReactiveRTV));
 
     // Hardware optical flow replaces the CPU block matcher as the motion source when the
     // engine is present. It is asked for the decoded frame's own size, which is the
@@ -1230,6 +1322,15 @@ bool D3D12Renderer::CreateVideoResources(){
     fsrv.Format=DXGI_FORMAT_R8_UINT;m_device->CreateShaderResourceView(nullptr,&fsrv,SRVCPU(NvofCostSRV));
     fsrv.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
     for(uint32_t i=0;i<4;++i)m_device->CreateShaderResourceView(nullptr,&fsrv,SRVCPU(NvofInputSRV+i));
+    // The resolve pass reads the decoded frame at t3 and the frame before it at t4.
+    // t3 feeds the colour weights of the joint-bilateral arm; t4 is what the
+    // residual-scored arm compares against, and it is also what the zero-motion
+    // test needs - the pair NVOFA hands over for free and FidelityFX does not.
+    // t5 stays a null view: the table is three wide because the root signature's
+    // overlay range was sized for the compositor.
+    m_device->CreateShaderResourceView(m_decodedTexture.Get(),&fsrv,SRVCPU(ResolveColorSRV));
+    m_device->CreateShaderResourceView(m_prevDecodedTexture.Get(),&fsrv,SRVCPU(ResolveColorSRV+1));
+    m_device->CreateShaderResourceView(nullptr,&fsrv,SRVCPU(ResolveColorSRV+2));
     const HardwareFlowPlan flowPlan=PlanHardwareFlow(m_sourceW,m_sourceH,m_renderW,m_renderH);
     m_nvofMotionScaleX=flowPlan.motionScaleX;m_nvofMotionScaleY=flowPlan.motionScaleY;
     // Which estimator to try, and in what order. NVOFA is a dedicated engine and
@@ -1255,6 +1356,63 @@ bool D3D12Renderer::CreateVideoResources(){
     m_flowOff=flowPreferenceSet&&_wcsicmp(flowPreference,L"off")==0;
     const bool preferFfx=flowPreferenceSet&&_wcsicmp(flowPreference,L"ffx")==0;
     const bool preferNvof=flowPreferenceSet&&_wcsicmp(flowPreference,L"nvof")==0;
+    {
+        wchar_t v[16]{};
+        m_resolveEdgeAware=GetEnvironmentVariableW(L"DLSS5_NVOF_RESOLVE_EDGE",v,16)!=0&&v[0]==L'1';
+        v[0]=L'\0';
+        m_resolveSelect=false;
+        if(GetEnvironmentVariableW(L"DLSS5_NVOF_RESOLVE_SELECT",v,16)!=0&&v[0]>L'0'){
+            // 1 selects, 2 and 3 dump the previous and current luma instead.
+            m_resolveSelect=v[0]!=L'0';
+            m_resolveSelectMode=uint32_t(v[0]-L'0');
+        }
+        v[0]=L'\0';
+        if(GetEnvironmentVariableW(L"DLSS5_NVOF_SELECT_BIAS",v,16)!=0){
+            const float bias=float(_wtof(v));
+            if(bias>=0.0f&&bias<0.5f)m_selectBias=bias;
+        }
+        v[0]=L'\0';
+        if(GetEnvironmentVariableW(L"DLSS5_NVOF_RESOLVE_SIGMA",v,16)!=0){
+            const float sigma=float(_wtof(v));
+            if(sigma>0.005f&&sigma<1.0f)m_resolveColorSigma=sigma;
+        }
+        v[0]=L'\0';
+        m_selectSub=GetEnvironmentVariableW(L"DLSS5_NVOF_SELECT_SUB",v,16)!=0&&v[0]==L'1';
+    }
+    {
+        // The dark-region filter on the upscaler's colour input (SourceDenoiseShader.h).
+        // 0 or unset is the shipped path: the pass is not drawn, the texture is never
+        // read, and the frame FSR 4 sees is byte for byte the one it saw before.
+        // 1/2/3 are the ladder, each a (strength, range sigma) pair measured in linear
+        // light - the sigma is what separates noise from an edge at that brightness.
+        wchar_t v[16]{};
+        m_sourceDenoise=0;
+        if(GetEnvironmentVariableW(L"DLSS5_SOURCE_DENOISE",v,16)!=0&&v[0]>=L'0'&&v[0]<=L'5')
+            m_sourceDenoise=int(v[0]-L'0');
+        switch(m_sourceDenoise){
+        case 1: m_denoiseStrength=0.50f; m_denoiseSigma=0.004f; break;
+        case 2: m_denoiseStrength=0.75f; m_denoiseSigma=0.006f; break;
+        case 3: m_denoiseStrength=1.00f; m_denoiseSigma=0.008f; break;
+        // 4 and 5 are not product rungs. They exist to answer one question: does the
+        // flicker respond to the input at all? At 0.05 the range term stops separating
+        // noise from an edge in the dark and the mask flattens that region outright,
+        // so whatever survives is not driven by what the upscaler was handed.
+        case 4: m_denoiseStrength=1.00f; m_denoiseSigma=0.020f; break;
+        case 5: m_denoiseStrength=1.00f; m_denoiseSigma=0.050f; break;
+        default: m_denoiseStrength=0.0f; m_denoiseSigma=0.004f; break;
+        }
+    }
+    {
+        // The temporal clamp behind the upscaler (PostStabilizeShader.h). 0 or unset
+        // is the shipped path: the pass is not drawn and the sharpen reads the FSR 4
+        // frame it always read. 1/2/3 are the strength ladder; the darkness and
+        // flatness masks keep anything with a gradient or a fast vector out of it.
+        wchar_t v[16]{};
+        m_postClamp=0;
+        if(GetEnvironmentVariableW(L"DLSS5_POST_CLAMP",v,16)!=0&&v[0]>=L'0'&&v[0]<=L'3')
+            m_postClamp=int(v[0]-L'0');
+        m_postStrength=(m_postClamp==1)?0.55f:(m_postClamp==2)?0.75f:(m_postClamp==3)?1.00f:0.0f;
+    }
     // 0x10DE is NVIDIA. Anything else - including a vendor id nobody has taught
     // this file yet - takes the compute estimator as the default, which is the
     // choice that comes up rather than the one that has to fail first.
@@ -1290,9 +1448,16 @@ bool D3D12Renderer::CreateVideoResources(){
             m_ffxOfActive=true;
             // FidelityFX keeps its own ping-pong of luminance levels and does not
             // hand the pair back, so the resolve pass's zero-motion test - which
-            // reads both frames at t3/t4 - has nothing to read here. Off, and said
-            // so in the log, because it changes what a static frame produces.
-            m_flowZeroMotionTest=false;
+            // reads both frames at t3/t4 - has nothing to read from the engine.
+            // The renderer now keeps that pair itself (m_prevDecodedTexture), so
+            // the test is available here too; it stays behind a switch until it is
+            // measured, because on this arm it costs a full-frame copy and the
+            // fixed field it suppresses is the one NVOFA was measured to produce,
+            // not one this estimator has been shown to.
+            {
+                wchar_t z[16]{};
+                m_flowZeroMotionTest=GetEnvironmentVariableW(L"DLSS5_NVOF_ZERO_MOTION",z,16)!=0&&z[0]==L'1';
+            }
         }
     }
     // One line per session, because a log that does not name the estimator cannot tell
@@ -1310,7 +1475,8 @@ bool D3D12Renderer::CreateVideoResources(){
         LOG("Motion guide backend: FidelityFX optical flow (compute, 8x8 blocks) on the decoded "
             <<m_sourceW<<"x"<<m_sourceH<<" frame, vectors scaled by "<<m_nvofMotionScaleX<<","
             <<m_nvofMotionScaleY<<" into the "<<m_renderW<<"x"<<m_renderH
-            <<" DLSS input; forward field only, no cost surface, zero-motion test off"
+            <<" DLSS input; forward field only, no cost surface, zero-motion test "
+            <<(m_flowZeroMotionTest?"on (the renderer keeps the frame pair)":"off")
             <<(!flowPreferenceSet&&!nvofEngineExpected
                    ?"; the default motion source on this adapter, whose vendor ships no flow engine."
                    :"."));
@@ -1323,6 +1489,26 @@ bool D3D12Renderer::CreateVideoResources(){
                                                     :"the default FidelityFX estimator did not come up for the decoded frame"))
                               :flowPlan.refusal))
             <<"; decoded "<<m_sourceW<<"x"<<m_sourceH<<", DLSS input "<<m_renderW<<"x"<<m_renderH<<".");
+    if(m_resolveEdgeAware)
+        // Parenthesised: LOG is `_oss << x`, and << binds tighter than ?:, so an
+        // unwrapped ternary logs the boolean and throws the two strings away.
+        LOG((m_ffxOfActive
+                ?"Motion resolve: joint-bilateral expansion of the 8x8 field (DLSS5_NVOF_RESOLVE_EDGE), colour from the decoded frame."
+                :"Motion resolve: DLSS5_NVOF_RESOLVE_EDGE is set but this backend has no free colour slot; NEAREST stays in force."));
+    if(m_resolveSelect)
+        LOG((m_ffxOfActive
+                ?(m_selectSub
+                    ?"Motion resolve: residual-scored selection over the four neighbouring cells, their blend and zero (DLSS5_NVOF_RESOLVE_SELECT), against the previous decoded frame, plus parabolic sub-pixel refinement of the winner (DLSS5_NVOF_SELECT_SUB)."
+                    :"Motion resolve: residual-scored selection over the four neighbouring cells, their blend and zero (DLSS5_NVOF_RESOLVE_SELECT), against the previous decoded frame.")
+                :"Motion resolve: DLSS5_NVOF_RESOLVE_SELECT is set but this backend keeps its own input pair; NEAREST stays in force."));
+    if(m_sourceDenoise)
+        LOG("Playback upscale: dark-region edge-preserving filter on the colour input, strength "
+            <<m_denoiseStrength<<" range sigma "<<m_denoiseSigma
+            <<" (DLSS5_SOURCE_DENOISE). FSR 4 reads the filtered frame.");
+    if(m_postClamp)
+        LOG("Playback upscale: temporal clamp behind the upscaler, strength "
+            <<m_postStrength<<", dark below linear 0.06, flat within 0.02 "
+            <<"(DLSS5_POST_CLAMP). The sharpen reads the clamped frame.");
 
     // The motion-field dump, configured once. A directory is the whole switch: no
     // directory, no hook, and every frame below skips on one empty-string test.
@@ -1525,6 +1711,44 @@ bool D3D12Renderer::CreateVideoResources(){
         m_timestampMapped=static_cast<const uint64_t*>(stamps);
     }
 
+    // Frame-level GPU marks. Same shape as the pair above, eight per slot instead
+    // of two, and created only for the arm that reads them: on the shipped path
+    // there is no heap, no EndQuery and no ResolveQueryData, so the frame's
+    // command stream is byte for byte what it was before this existed.
+    {
+        wchar_t timing[8]{};
+        m_gpuMarkTiming = GetEnvironmentVariableW(L"DLSS5_GPU_TIMING", timing, 8) != 0 &&
+                          timing[0] == L'1';
+    }
+    if (m_gpuMarkTiming) {
+        if (!m_timestampFrequency) m_queue->GetTimestampFrequency(&m_timestampFrequency);
+        D3D12_QUERY_HEAP_DESC mqh{};
+        mqh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        mqh.Count = FrameCount * GpuMarkCount;
+        if (!HR(m_device->CreateQueryHeap(&mqh, IID_PPV_ARGS(&m_gpuMarkHeap)),
+                "Create frame mark query heap")) return false;
+        D3D12_RESOURCE_DESC mrd{};
+        mrd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        mrd.Width = uint64_t{FrameCount} * GpuMarkCount * sizeof(uint64_t);
+        mrd.Height = 1;
+        mrd.DepthOrArraySize = 1;
+        mrd.MipLevels = 1;
+        mrd.SampleDesc.Count = 1;
+        mrd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (!HR(m_device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &mrd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_gpuMarkReadback)),
+                "Create frame mark readback")) return false;
+        m_gpuMarkReadback->SetName(L"Frame_Mark_Readback");
+        void* marks = nullptr;
+        const D3D12_RANGE markRange{0, static_cast<SIZE_T>(mrd.Width)};
+        if (!HR(m_gpuMarkReadback->Map(0, &markRange, &marks),
+                "Map frame mark readback")) return false;
+        m_gpuMarkMapped = static_cast<const uint64_t*>(marks);
+        LOG("Frame GPU marks armed (DLSS5_GPU_TIMING=1): " << (GpuMarkCount - 1)
+            << " segments per frame at " << m_timestampFrequency
+            << " Hz; first report after 60 frames, then every 240.");
+    }
+
     LOG("DLSS resource contract ready: Color=R16G16B16A16_FLOAT " << m_renderW << "x" << m_renderH
         << ", MV=R16G16_FLOAT " << m_renderW << "x" << m_renderH
         << ", Depth=R32_TYPELESS resource / D32_FLOAT DSV / R32_FLOAT SRV " << m_renderW << "x" << m_renderH
@@ -1621,6 +1845,7 @@ bool D3D12Renderer::RenderFrameInternal(const uint8_t*bgra,size_t bytes,const fl
     const uint32_t slot=m_frameSlot%FrameCount;
     if(!WaitForFrameSlot(slot, &m_renderSlotWaitNanos)) return false;
     HarvestNeuralTimings();
+    HarvestGpuMarks();
     HarvestVsrTimings();
     SampleLocalVideoMemory();
     if(nv12Source){
@@ -1630,6 +1855,27 @@ bool D3D12Renderer::RenderFrameInternal(const uint8_t*bgra,size_t bytes,const fl
         CopyMappedRows(m_uploadMapped[slot],m_sourceChromaFootprint,bgra+size_t(m_sourceW)*m_sourceH,size_t(m_sourceW),m_sourceH/2u);
     }else CopyMappedRows(m_uploadMapped[slot],m_uploadFootprint,bgra,videoRow,m_sourceH);
     if(guidesUsed)CopyMappedRows(m_guideMapped[slot],m_guideFootprint,guideGridRGBA32F,guideRow,m_gridH);
+    if(guidesUsed&&Fsr4ReactiveInService()){
+        // The mask itself is only visible to FSR; these numbers prove the arm
+        // was fed a non-trivial field and make a no-op result explainable.
+        const size_t cells=size_t(m_gridW)*m_gridH;
+        double sum=0.0;uint64_t high=0;
+        for(size_t i=0;i<cells;++i){
+            const float raw=guideGridRGBA32F[i*4u+3u];
+            const float r=std::clamp((raw-m_reactiveThreshold)
+                *(m_reactiveScale>0.0f?1.0f/m_reactiveScale:0.0f),0.0f,1.0f)*m_reactiveMax;
+            sum+=r;if(r>0.5f)++high;
+        }
+        m_reactiveStatsSum+=sum/double(cells);
+        m_reactiveStatsHigh+=high;
+        m_reactiveStatsCells+=cells;
+        if(++m_reactiveStatsFrames%12u==0u)
+            LOG("FSR 4 reactive mask: mean="
+                <<(m_reactiveStatsSum/double(m_reactiveStatsFrames))
+                <<" >0.5="
+                <<(100.0*double(m_reactiveStatsHigh)/double(m_reactiveStatsCells))
+                <<"% over "<<m_reactiveStatsFrames<<" frames.");
+    }
     if(m_exposureUploadMapped){
         const float value=m_exposureSmoother.Exposure();
         std::memcpy(m_exposureUploadMapped+size_t(slot)*D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,&value,sizeof(value));
@@ -1943,6 +2189,27 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
     // flushes on time in the ordinary case; this is the backstop for a caller
     // that got here first.
     if(m_fgDeferredPending&&!FlushDeferredPresent())return false;
+    // Frame marks (DLSS5_GPU_TIMING=1). One EndQuery per segment boundary on the
+    // frame's own list; the whole set is resolved just before Close and harvested
+    // once this slot's fence retires. Off by default, and then this lambda and
+    // every call to it cost a branch.
+    auto mark=[&](uint32_t i){
+        if(m_gpuMarkTiming&&m_gpuMarkHeap)
+            cmd->EndQuery(m_gpuMarkHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*GpuMarkCount+i);
+    };
+    // The same set closed and resolved, once per path out of this function that
+    // owns a list of its own: the frame-generation island closes this one early,
+    // so its run has to be published before the island takes the list away.
+    auto resolveMarks=[&](){
+        if(m_gpuMarkTiming&&m_gpuMarkHeap&&m_gpuMarkReadback){
+            cmd->EndQuery(m_gpuMarkHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*GpuMarkCount+6u);
+            cmd->ResolveQueryData(m_gpuMarkHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,
+                                  slot*GpuMarkCount,GpuMarkCount-1u,m_gpuMarkReadback.Get(),
+                                  uint64_t{slot}*GpuMarkCount*sizeof(uint64_t));
+            m_gpuMarkPending[slot]=true;
+        }
+    };
+    mark(0);
     const bool guidesUsed=GuidesRequired();
     // False on the first frame of a stream and on every cut: there is no previous frame
     // to compare against. The compact CPU grid is already all-zero on exactly those
@@ -1995,10 +2262,24 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
         // asked (SetZeroMotionTest), because that render is cached under a key that
         // says which field it was made with.
         const bool zeroMotionTest=m_flowZeroMotionTest&&(m_preserveSource||m_zeroMotionTest);
-        const float resolve[8]={unit,unit,0.0f,0.0f,
-                                m_nvofMotionScaleX,m_nvofMotionScaleY,cells,zeroMotionTest?1.0f:0.0f};
-        cmd->SetGraphicsRoot32BitConstants(RootConstants,8,resolve,0);
-        cmd->SetGraphicsRootDescriptorTable(RootOverlay,SRVGPU(NvofInputSRV+(m_nvofActive?m_nvof.CurrentInput():0u)));
+        // The ninth and tenth constants are the edge-aware expansion and its colour
+        // tolerance. NVOFA keeps its alternating input pair at t3/t4 because the
+        // zero-motion test and the round-trip gate read both; FFX has neither, so
+        // it spends t3 and t4 on this frame and the one before it - which is what
+        // the colour guidance, the residual-scored selection and the zero-motion
+        // test all need, and the reason the copy above exists.
+        const bool ffxPair=m_ffxOfActive&&!m_nvofActive&&m_prevDecodedValid;
+        const bool edge=ffxPair&&m_resolveEdgeAware;
+        const bool select=ffxPair&&m_resolveSelect&&!edge;
+        const bool selectSub=select&&m_selectSub;
+        const float resolve[13]={unit,unit,0.0f,0.0f,
+                                 m_nvofMotionScaleX,m_nvofMotionScaleY,cells,zeroMotionTest?1.0f:0.0f,
+                                 edge?1.0f:0.0f,m_resolveColorSigma,select?float(m_resolveSelectMode):0.0f,
+                                 m_selectBias,selectSub?1.0f:0.0f};
+        cmd->SetGraphicsRoot32BitConstants(RootConstants,13,resolve,0);
+        cmd->SetGraphicsRootDescriptorTable(RootOverlay,
+            SRVGPU((edge||select||(ffxPair&&zeroMotionTest))?ResolveColorSRV
+                                                                 :NvofInputSRV+(m_nvofActive?m_nvof.CurrentInput():0u)));
         cmd->DrawInstanced(3,1,0,0);
         if(m_nvofActive)m_nvof.EndRead(cmd);
     }else{
@@ -2014,6 +2295,52 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
         cmd->ClearRenderTargetView(RTV(FrameCount+1),zero,0,nullptr);
     }
     Barrier(cmd,m_motion.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,GuideReadState);m_guidesInRT=false;
+    mark(1);   // guides: the motion field and the depth proxy, at render size
+
+    // The previous decoded frame, kept for the next frame's residual-scored resolve.
+    // Recorded here, after every reader of this frame's copy has run and before the
+    // decoder overwrites it, so "previous" means the pair the resolve just compared
+    // rather than whichever texture the decoder happens to hold. Cheap by
+    // construction: one resource copy at the source's size, 3.7 MB at 1280x720.
+    // The FFX arm's own copy of the pair its estimator was handed; NVOFA keeps an
+    // input pair of its own and reads that instead, so nothing is copied for it.
+    const bool ffxNeedsPair=m_ffxOfActive&&!m_nvofActive&&(m_resolveSelect||m_flowZeroMotionTest);
+    if(ffxNeedsPair&&!m_sourceInCopyDest){
+        Barrier(cmd,m_decodedTexture.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyResource(m_prevDecodedTexture.Get(),m_decodedTexture.Get());
+        Barrier(cmd,m_decodedTexture.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        m_prevDecodedValid=true;
+    }else if(ffxNeedsPair){
+        // No copy this frame: whatever the texture holds is older than "one frame
+        // back", and a residual scored against the wrong pair is worse than no
+        // selection at all. The resolve pass falls back to NEAREST for this frame.
+        m_prevDecodedValid=false;
+    }
+
+    // Optional FSR reactive mask. Only the A/B arm binds it; the control arm
+    // leaves dispatch.reactive empty and never pays for this draw. The guide
+    // grid is still in PIXEL_SHADER_RESOURCE after its copy above, so the same
+    // table serves both expansions. Flow-off clears it like the motion field
+    // so a diagnostic arm cannot leak the previous frame's mask.
+    if(Fsr4ReactiveInService()){
+        if(!m_reactiveInRT)Barrier(cmd,m_reactive.Get(),GuideReadState,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        m_reactiveInRT=true;
+        auto rrt=RTV(ReactiveRTV);
+        cmd->OMSetRenderTargets(1,&rrt,FALSE,nullptr);
+        cmd->SetGraphicsRootSignature(m_rootSig.Get());
+        cmd->SetPipelineState(m_psoExpandReactive.Get());
+        cmd->SetGraphicsRootDescriptorTable(RootView,SRVGPU(5));
+        const float params[4]={m_reactiveThreshold,
+                                m_reactiveScale>0.0f?1.0f/m_reactiveScale:0.0f,
+                                m_reactiveMax,0.0f};
+        cmd->SetGraphicsRoot32BitConstants(RootConstants,4,params,0);
+        if(m_flowOff){
+            const float zero[4]={0.0f,0.0f,0.0f,0.0f};
+            cmd->ClearRenderTargetView(rrt,zero,0,nullptr);
+        }else cmd->DrawInstanced(3,1,0,0);
+        Barrier(cmd,m_reactive.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,GuideReadState);m_reactiveInRT=false;
+    }
+
     // Written out here, not at the top of the next frame: a deferred copy made
     // "which frame is this field for" a guess, and the first attempt at this
     // dump produced fields that belonged to a different source frame than the
@@ -2055,6 +2382,27 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
         cmd->SetGraphicsRoot32BitConstants(RootCompose,4,hdr,ComposeHdrOffset);
     }else{cmd->SetPipelineState(m_psoConvert.Get());cmd->SetGraphicsRootDescriptorTable(RootView,SRVGPU(0));}
     cmd->DrawInstanced(3,1,0,0);Barrier(cmd,m_dlssColor.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,GuideReadState);m_colorInRT=false;
+    mark(2);   // convert: the decoded frame into the linear FP16 the chain reads
+
+    // The dark-region filter, on the frame the conversion just wrote and before
+    // anything reads it. It is a separate draw rather than a branch in PSConvert
+    // for the same reason the edge-aware resolve is a separate program: the off
+    // arm must not pay for the taps, and the shipped frame must stay byte-identical.
+    // The source is put back in GuideReadState afterwards because FSR 4 and the
+    // debug views read it from there.
+    if(m_sourceDenoise&&m_psoSourceDenoise&&m_denoiseColor){
+        Barrier(cmd,m_dlssColor.Get(),GuideReadState,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Barrier(cmd,m_denoiseColor.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        auto drt=RTV(SourceDenoiseRTV);cmd->OMSetRenderTargets(1,&drt,FALSE,nullptr);
+        cmd->SetPipelineState(m_psoSourceDenoise.Get());
+        cmd->SetGraphicsRootDescriptorTable(RootView,SRVGPU(4));
+        const float nd[4]={1.0f/float(m_renderW?m_renderW:1),1.0f/float(m_renderH?m_renderH:1),
+                           m_denoiseStrength,m_denoiseSigma};
+        cmd->SetGraphicsRoot32BitConstants(RootConstants,4,nd,0);
+        cmd->DrawInstanced(3,1,0,0);
+        Barrier(cmd,m_denoiseColor.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Barrier(cmd,m_dlssColor.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,GuideReadState);
+    }
 
     ++m_framesPresented;
 
@@ -2122,6 +2470,7 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
     }
 
     m_lastDLSSUsed=used;
+    mark(3);   // denoise (when armed) + NGX evaluate, when this machine has it
     // This player's own upscale, when the switch is on and there is no NGX to
     // do it: the present draw below samples the sharpened frame instead of the
     // source-size one, and nothing above this line learns a second geometry
@@ -2131,6 +2480,7 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
     // the convert reads the upscaler's INPUT (m_dlssColor) instead - the
     // island no longer forces FSR 4 to run under an Off pill.
     if(UpscalePresentActive())RecordUpscalePresent(cmd);
+    mark(4);   // upscale: FSR 4 (or EASU/Catmull-Rom) + the optional post clamp + CAS
     // Playback frame generation through the FidelityFX island. The convert
     // pass lands this frame in the shared BGRA8 input on the frame's own list;
     // the list is then closed and executed, the shared fence is signalled past
@@ -2175,9 +2525,12 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
     const bool islandWanted=m_fgFfxIsland&&!m_fgFfxFailed&&m_psoFgConvert&&m_fgFfxInput&&m_fgFfxOutput;
     if(islandWanted&&fgWanted){
         m_fgDoublingActive=false;
+        mark(5);   // the island's own convert ends the run this list can see
         RecordFrameGenConvert(cmd);
+        resolveMarks();
         if(!DeviceHR(cmd->Close(),"Close frame list before frame generation")) return false;
         {ID3D12CommandList*ls[]={cmd};m_queue->ExecuteCommandLists(1,ls);}
+        const auto islandStart=std::chrono::steady_clock::now();
         const uint64_t waitValue=++m_fgFfxFenceValue;
         if(!DeviceHR(m_queue->Signal(m_fgFfxFence.Get(),waitValue),"Signal shared frame-generation fence")) return false;
         const bool generated=m_fgFfx->EvaluateIsolated(m_fgFfxInput.Get(),m_fgFfxOutput.Get(),
@@ -2205,6 +2558,12 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
             // the island was handed is exactly that boundary.
             if(!WaitFgFenceValue(waitValue)) return false;
         }
+        // The island's cost as this thread pays it: EvaluateIsolated does not
+        // return until the generated frame is on its device, so this is wall time
+        // the frame budget loses, not just a submission.
+        m_fgIslandMsSum+=std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-islandStart).count();
+        ++m_fgIslandFrames;
         // The island's wait (or the fence wait above) has retired the frame
         // list, so its allocator can be reset for the present submission(s).
         if(!DeviceHR(m_allocators[slot]->Reset(),"Reset frame allocator after frame generation")) return false;
@@ -2349,6 +2708,7 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
     // skipped presents past the feature recreate rendered 900/900 "verified" frames with
     // DLAA only (0.46 ms neural GPU time against 5.7 ms), bit-for-bit non-neural.
     {
+        mark(5);   // frame generation (island) ends here; the present draw starts
         const present_scale::Target target=CurrentPresentTarget();
         RecordVsr(cmd,slot,target);
         uint32_t bi=m_swapchain->GetCurrentBackBufferIndex();Barrier(cmd,m_backbuffers[bi].Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2402,6 +2762,11 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
         if(debugPixelResource)Barrier(cmd,debugPixelResource,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,debugBefore);
         Barrier(cmd,m_backbuffers[bi].Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
     }
+    // Everything the frame's GPU work consists of has been recorded by now, so the
+    // last mark lands here and the whole run is resolved in one call on this list.
+    // The fence that publishes it is the frame's own, which is why the harvest only
+    // reads a slot the GPU has already passed.
+    resolveMarks();
     if(!DeviceHR(cmd->Close(),"Close frame command list")) return false;
     ID3D12CommandList*ls[]={cmd};m_queue->ExecuteCommandLists(1,ls);
     return PresentSwapchain("Present");
@@ -2539,9 +2904,26 @@ bool D3D12Renderer::CreateUpscalePresentResources()
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
             IID_PPV_ARGS(m_upscaleSharp.GetAddressOf()))))
         return false;
+    // The temporal clamp's two frames (PostStabilizeShader.h): this frame's output and
+    // the one it reprojects from. Same size and format as the upscale targets, so the
+    // clamp needs no resampling beyond the reprojection itself.
+    if (FAILED(m_device->CreateCommittedResource(
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &target,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+            IID_PPV_ARGS(m_stableOut.GetAddressOf()))))
+        return false;
+    if (FAILED(m_device->CreateCommittedResource(
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &target,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+            IID_PPV_ARGS(m_stablePrev.GetAddressOf()))))
+        return false;
+    m_stableOut->SetName(L"Upscale_PostClamp_Output");
+    m_stablePrev->SetName(L"Upscale_PostClamp_History");
+    // New targets, no history: the first frame through the clamp runs as a copy.
+    m_postValid = false;
     D3D12_DESCRIPTOR_HEAP_DESC srvHeap{};
     srvHeap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    srvHeap.NumDescriptors = 1;  // the stretched frame, read by the sharpen pass
+    srvHeap.NumDescriptors = 2;  // the stretched frame, then the clamped one
     srvHeap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(m_device->CreateDescriptorHeap(&srvHeap, IID_PPV_ARGS(m_upscaleSrvHeap.GetAddressOf()))))
         return false;
@@ -2558,6 +2940,9 @@ bool D3D12Renderer::CreateUpscalePresentResources()
         second.ptr += rtvInc;
         m_device->CreateRenderTargetView(m_upscaleSharp.Get(), nullptr, second);
     }
+    // The clamp's target is written by a draw that binds the shared signatures and
+    // heaps, so its view lives in the shared RTV heap, not this one.
+    m_device->CreateRenderTargetView(m_stableOut.Get(), nullptr, RTV(StabRTV));
     // The sharpened frame is what present samples, so its view lives in the
     // present chain's own heap at the slot the backbuffer pass binds.
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -2571,6 +2956,28 @@ bool D3D12Renderer::CreateUpscalePresentResources()
     // bound per draw in RecordUpscalePresent.
     m_device->CreateShaderResourceView(m_upscaleStretch.Get(), &view,
                                        m_upscaleSrvHeap->GetCPUDescriptorHandleForHeapStart());
+    {
+        // Slot 1 of the filter's heap: the clamped frame, which the sharpen reads
+        // instead of slot 0 when the clamp ran.
+        D3D12_CPU_DESCRIPTOR_HANDLE clamped = m_upscaleSrvHeap->GetCPUDescriptorHandleForHeapStart();
+        clamped.ptr += m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        m_device->CreateShaderResourceView(m_stableOut.Get(), &view, clamped);
+    }
+    // The clamp's own three inputs, in the shared heap at consecutive slots: the
+    // stretched frame at t0, then (history, motion) as the two-wide table the shared
+    // root signature binds at t1/t2. The motion view is a second descriptor for the
+    // same texture - it already has one at slot 2, which nothing here can reuse
+    // because the table has to be contiguous.
+    m_device->CreateShaderResourceView(m_upscaleStretch.Get(), &view, SRVCPU(StabSourceSRV));
+    m_device->CreateShaderResourceView(m_stablePrev.Get(), &view, SRVCPU(StabHistSRV));
+    {
+        // The motion plane is RG16F, not the FP16 colour format above: a view whose
+        // format does not match the resource is rejected on debug layers and reads
+        // garbage elsewhere.
+        D3D12_SHADER_RESOURCE_VIEW_DESC motionView = view;
+        motionView.Format = DXGI_FORMAT_R16G16_FLOAT;
+        m_device->CreateShaderResourceView(m_motion.Get(), &motionView, SRVCPU(StabMotionSRV));
+    }
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
     pso.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -4240,6 +4647,27 @@ void D3D12Renderer::ReadFrameGenDiagnostics()
         LOG("Playback upscale: DLSS5_FSR4_GUIDES=0 - FSR 4 reprojects against the "
             "zero-motion constants (identity reprojection), not the guide field.");
     }
+    // Optional reactive mask arm, off by default. It changes only FSR's third
+    // temporal input: motion and depth come from the same guide pair in both
+    // arms, so any picture difference is attributable to the mask.
+    if (readFlag(L"DLSS5_FSR4_REACTIVE") == 1) m_fsr4Reactive = true;
+    wchar_t reactiveValue[32] = {};
+    if (GetEnvironmentVariableW(L"DLSS5_FSR4_REACTIVE_THRESHOLD", reactiveValue, 32))
+        m_reactiveThreshold = std::clamp(float(_wtof(reactiveValue)), 0.0f, 1.0f);
+    if (GetEnvironmentVariableW(L"DLSS5_FSR4_REACTIVE_SCALE", reactiveValue, 32))
+        m_reactiveScale = std::clamp(float(_wtof(reactiveValue)), 0.001f, 1.0f);
+    if (GetEnvironmentVariableW(L"DLSS5_FSR4_REACTIVE_MAX", reactiveValue, 32))
+        m_reactiveMax = std::clamp(float(_wtof(reactiveValue)), 0.0f, 1.0f);
+    if (m_fsr4Reactive) {
+        LOG("Playback upscale: DLSS5_FSR4_REACTIVE=1 - FSR 4 also receives the "
+            "R8 reactive mask expanded from the guide grid's reprojection-SAD "
+            "A channel; motion and depth are unchanged. Mapping: threshold="
+            << m_reactiveThreshold << " scale=" << m_reactiveScale
+            << " max=" << m_reactiveMax << ".");
+    } else {
+        LOG("Playback upscale: the FSR 4 reactive mask is off (default); "
+            "DLSS5_FSR4_REACTIVE=1 enables the A/B arm.");
+    }
     // The engine choice, 0..3 (Auto / FSR 4 / FSR1 / CAS). The environment
     // outranks the persisted ini choice, so an A/B run is never overridden.
     const int engine = readFlag(L"DLSS5_UPSCALE_ENGINE");
@@ -4826,6 +5254,10 @@ void D3D12Renderer::RecordUpscalePresent(ID3D12GraphicsCommandList* cmd)
     const UINT rtvInc = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     const D3D12_GPU_DESCRIPTOR_HANDLE ownSrv =
         m_upscaleSrvHeap->GetGPUDescriptorHandleForHeapStart();
+    // Slot 1 of the same heap: the frame the temporal clamp wrote, which the sharpen
+    // reads instead when that arm ran.
+    D3D12_GPU_DESCRIPTOR_HANDLE ownSrvClamped = ownSrv;
+    ownSrvClamped.ptr += m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const D3D12_CPU_DESCRIPTOR_HANDLE rtvBase = m_upscaleRtvHeap->GetCPUDescriptorHandleForHeapStart();
     ID3D12DescriptorHeap* heaps[] = {m_upscaleSrvHeap.Get()};
     cmd->SetDescriptorHeaps(1, heaps);
@@ -4863,13 +5295,20 @@ void D3D12Renderer::RecordUpscalePresent(ID3D12GraphicsCommandList* cmd)
         // which is what sends the dispatch back to its constants.
         ID3D12Resource* depthGuide = nullptr;
         ID3D12Resource* motionGuide = nullptr;
+        ID3D12Resource* reactiveGuide = nullptr;
         if (GuidesRequired()) {
             depthGuide = m_depth.Get();
             motionGuide = m_motion.Get();
+            if (Fsr4ReactiveInService()) reactiveGuide = m_reactive.Get();
         }
-        stretched = m_fsrUpscale->Dispatch(cmd, m_dlssColor.Get(), m_upscaleStretch.Get(),
+        // What FSR 4 is asked to reconstruct: the converted frame, or the same
+        // frame through the dark-region filter when that arm is on. Both are
+        // render-size linear FP16 in NON_PIXEL_SHADER_RESOURCE here.
+        ID3D12Resource* srColor=(m_sourceDenoise&&m_denoiseColor)
+            ? m_denoiseColor.Get() : m_dlssColor.Get();
+        stretched = m_fsrUpscale->Dispatch(cmd, srColor, m_upscaleStretch.Get(),
                                            m_upsResetPending, m_upsFrameTimeMs,
-                                           depthGuide, motionGuide);
+                                           depthGuide, motionGuide, reactiveGuide);
         Barrier(cmd, m_upscaleStretch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         if (stretched) {
@@ -4933,6 +5372,53 @@ void D3D12Renderer::RecordUpscalePresent(ID3D12GraphicsCommandList* cmd)
         Barrier(cmd, m_upscaleStretch.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
+    // ---- temporal clamp: hold the flat dark regions still ------------------
+    //
+    // PostStabilizeShader.h. Behind the upscaler on purpose: the pass in front of it
+    // was measured and could not move this (docs/BENCHMARK.md, "The input does not
+    // drive it"), so what is left is to take the frame the upscaler produced and
+    // blend in its own reprojected history where there is no gradient to be wrong
+    // about. The sharpen below then reads the clamped frame, so it does not put the
+    // shimmer back.
+    bool clamped = false;
+    if (m_postClamp && m_psoPostStabilize && m_stableOut && m_stablePrev) {
+        const D3D12_CPU_DESCRIPTOR_HANDLE stabTarget = RTV(StabRTV);
+        Barrier(cmd, m_stableOut.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET);
+        {
+            ID3D12DescriptorHeap* stabHeaps[] = {m_srvHeap.Get()};
+            cmd->SetDescriptorHeaps(1, stabHeaps);
+        }
+        cmd->SetGraphicsRootSignature(m_rootSig.Get());
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd->RSSetViewports(1, &viewport);
+        cmd->RSSetScissorRects(1, &scissor);
+        cmd->OMSetRenderTargets(1, &stabTarget, FALSE, nullptr);
+        cmd->SetPipelineState(m_psoPostStabilize.Get());
+        cmd->SetGraphicsRootDescriptorTable(RootView, SRVGPU(StabSourceSRV));
+        cmd->SetGraphicsRootDescriptorTable(RootReference, SRVGPU(StabHistSRV));
+        // The first frame after a reset has no history to reproject: strength 0 makes
+        // the pass a copy of this frame, which is also what refills the history.
+        const float stab[8] = {1.0f / float(m_outputW ? m_outputW : 1),
+                               1.0f / float(m_outputH ? m_outputH : 1),
+                               1.0f / float(m_renderW ? m_renderW : 1),
+                               1.0f / float(m_renderH ? m_renderH : 1),
+                               m_postValid ? m_postStrength : 0.0f,
+                               0.06f, 0.02f, 0.0f};
+        cmd->SetGraphicsRoot32BitConstants(RootConstants, 8, stab, 0);
+        cmd->DrawInstanced(3, 1, 0, 0);
+        Barrier(cmd, m_stableOut.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        // This frame becomes the history the next one reprojects from. One copy at the
+        // output's size (22 MB at 2560x1072), only on the arm that reads it.
+        Barrier(cmd, m_stablePrev.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyResource(m_stablePrev.Get(), m_stableOut.Get());
+        Barrier(cmd, m_stablePrev.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        m_postValid = true;
+        clamped = true;
+    }
     // ---- sharpen: CAS over the stretched frame's own neighbourhood ---------
     // Rebound whoever wrote the stretched frame: a compute dispatch leaves its
     // own root signature and descriptor heap current, and the graphics state
@@ -4947,7 +5433,7 @@ void D3D12Renderer::RecordUpscalePresent(ID3D12GraphicsCommandList* cmd)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE second = rtvBase;
         second.ptr += rtvInc;
-        draw(m_psoUpscaleSharp.Get(), second, ownSrv);
+        draw(m_psoUpscaleSharp.Get(), second, clamped ? ownSrvClamped : ownSrv);
     }
     Barrier(cmd, m_upscaleSharp.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -6128,6 +6614,49 @@ void D3D12Renderer::HarvestNeuralTimings(){
     if(end>begin)m_lastNeuralGpuMs=double(end-begin)*1000.0/double(m_timestampFrequency);
     for(uint32_t slot=0;slot<FrameCount;++slot)
         if(m_neuralTimingPending[slot]&&m_frameFence[slot]<=completed)m_neuralTimingPending[slot]=false;
+}
+
+void D3D12Renderer::HarvestGpuMarks(){
+    if(!m_gpuMarkTiming||!m_gpuMarkMapped||!m_fence||!m_timestampFrequency)return;
+    const uint64_t completed=m_fence->GetCompletedValue();
+    if(completed==UINT64_MAX)return;
+    for(uint32_t slot=0;slot<FrameCount;++slot){
+        if(!m_gpuMarkPending[slot]||m_frameFence[slot]>completed)continue;
+        m_gpuMarkPending[slot]=false;
+        const uint64_t*marks=m_gpuMarkMapped+uint64_t{slot}*GpuMarkCount;
+        // A slot that was never fully recorded leaves zeros here; comparing them is
+        // what rejects it.
+        if(marks[6]<=marks[0])continue;
+        const double toMs=1000.0/double(m_timestampFrequency);
+        for(uint32_t i=0;i<6;++i)
+            if(marks[i+1]>=marks[i])m_gpuSegSum[i]+=double(marks[i+1]-marks[i])*toMs;
+        m_gpuLastFrameMs=double(marks[6]-marks[0])*toMs;
+        m_gpuFrameSum+=m_gpuLastFrameMs;
+        ++m_gpuSegFrames;
+        // The first window is short because a 3-second clip never reaches the long
+        // one; later windows are 240 frames so a steady-state mean is not diluted
+        // by the first frame's cache load.
+        const uint32_t want=m_gpuSegReports?240u:60u;
+        if(m_gpuSegFrames>=want){
+            ++m_gpuSegReports;
+            // Busy time, not the frame interval. On a 23.976 fps rung the budget is
+            // 41.7 ms, so the gap between `total` and that number is what the
+            // display is making the queue wait for.
+            const double n=double(m_gpuSegFrames);
+            LOG("Frame GPU: " << m_gpuSegFrames << " frames, busy " << m_gpuFrameSum/n
+                << " ms | " << GpuSegmentName(0) << " " << m_gpuSegSum[0]/n
+                << " | " << GpuSegmentName(1) << " " << m_gpuSegSum[1]/n
+                << " | " << GpuSegmentName(2) << " " << m_gpuSegSum[2]/n
+                << " | " << GpuSegmentName(3) << " " << m_gpuSegSum[3]/n
+                << " | " << GpuSegmentName(4) << " " << m_gpuSegSum[4]/n
+                << " | " << GpuSegmentName(5) << " " << m_gpuSegSum[5]/n
+                << " ms (last frame " << m_gpuLastFrameMs << " ms)"
+                << (m_fgIslandFrames?" | island (CPU) "+
+                        std::to_string(m_fgIslandMsSum/double(m_fgIslandFrames))+" ms":""));
+            for(uint32_t i=0;i<6;++i)m_gpuSegSum[i]=0.0;
+            m_gpuFrameSum=0.0;m_gpuSegFrames=0;m_fgIslandMsSum=0.0;m_fgIslandFrames=0;
+        }
+    }
 }
 
 void D3D12Renderer::HarvestVsrTimings(){

@@ -81,9 +81,13 @@ public:
     // comment); null falls back to the constants. Their states are the ones
     // the guide pass leaves them in - the same states the constants sit in
     // after their one clear - so no extra barrier is owed around them.
+    // `reactiveGuide` is the optional R8 reprojection-SAD mask. Null is the
+    // shipped arm: FSR is handed an absent reactive resource. A non-null one
+    // must be in the same NON_PIXEL compute-readable state as the other guides.
     bool Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource* color, ID3D12Resource* output,
                   bool reset, float frameTimeMs,
-                  ID3D12Resource* depthGuide = nullptr, ID3D12Resource* motionGuide = nullptr);
+                  ID3D12Resource* depthGuide = nullptr, ID3D12Resource* motionGuide = nullptr,
+                  ID3D12Resource* reactiveGuide = nullptr);
 
     void Shutdown();
 

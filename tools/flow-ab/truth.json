@@ -59,6 +59,45 @@
     "height": 520,
     "frames": 72
   },
+  "edgeblock3": {
+    "kind": "layers",
+    "dx": -6.0,
+    "dy": 0,
+    "box": [
+      180,
+      340,
+      6.0
+    ],
+    "width": 1280,
+    "height": 520,
+    "frames": 72
+  },
+  "edgeblock2": {
+    "kind": "layers",
+    "dx": -6.0,
+    "dy": 0,
+    "box": [
+      180,
+      340,
+      6.0
+    ],
+    "width": 1280,
+    "height": 520,
+    "frames": 72
+  },
+  "edgeblock": {
+    "kind": "layers",
+    "dx": -6.0,
+    "dy": 0,
+    "box": [
+      180,
+      340,
+      6.0
+    ],
+    "width": 1280,
+    "height": 520,
+    "frames": 72
+  },
   "pan32": {
     "kind": "pan",
     "dy": -32.0,
@@ -66,5 +105,18 @@
     "width": 1280,
     "height": 520,
     "frames": 72
+  },
+  "edgeblock4": {
+    "kind": "layers",
+    "w": 1280,
+    "h": 520,
+    "count": 72,
+    "patch": [
+      180,
+      340,
+      6.0
+    ],
+    "dx": -6.0,
+    "note": "plate at 2.2x contrast, patch = a different region of the same plate normalised to mean 0.31 against a 0.55 background: mid-frequency structure on both sides, and 0.24 apart in luma so a residual test can tell them apart."
   }
 }

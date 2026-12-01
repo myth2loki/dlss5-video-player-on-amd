@@ -68,6 +68,7 @@ constexpr ffxReturnCode_t kFfxReturnOk = 0;
 #define FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM 14
 #define FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM 17
 #define FFX_API_SURFACE_FORMAT_R16G16_FLOAT 18
+#define FFX_API_SURFACE_FORMAT_R8_UNORM 25
 #define FFX_API_SURFACE_FORMAT_R32_FLOAT 28
 
 // ffx_api_types.h enum FfxApiResourceState - BIT FLAGS, not ordinals. The
@@ -302,6 +303,13 @@ using PfnFfxDispatch = ffxReturnCode_t(FFX_API*)(ffxContextSlot* context,
                                                  const ffxDispatchDescHeader* desc);
 using PfnFfxConfigure = ffxReturnCode_t(FFX_API*)(ffxContextSlot* context,
                                                   const ffxDispatchDescHeader* desc);
+// ffx_api.h: Query takes a MUTABLE descriptor header - the query writes its
+// answer into the descriptor - unlike Configure and Dispatch, whose headers
+// are const. The upscale backend uses this to ask the signed runtime which
+// optional inputs it actually consumes; without it an absent reactive effect
+// is indistinguishable from a resource that never reached the runtime.
+using PfnFfxQuery = ffxReturnCode_t(FFX_API*)(ffxContextSlot* context,
+                                              ffxApiHeader* desc);
 
 // The API version this declaration set was taken from; CreateContext refuses
 // anything it does not recognise, so a newer DLL fails loudly here instead of

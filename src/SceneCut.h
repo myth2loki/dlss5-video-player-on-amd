@@ -25,13 +25,15 @@
 namespace scene_cut {
 
 // Strength of the image evidence behind a scene-cut decision. The two arms are
-// kept apart because only the weak one is debounced: NVIDIA's DLSS Programming
+// kept apart because only the weak one is debounced by duration: NVIDIA's DLSS Programming
 // Guide 310.6.0 S3.13 asks for InReset on the first frame after a major
 // transition and warns that improper use "can result in temporal flickering,
 // heavy aliasing or other visual artifacts", so a false positive is far more
 // expensive than a late true positive - but a strong signal must still cut
 // immediately, which is also what x264/x265 do (their distance-ramped scenecut
-// threshold never blocks a decisive cut).
+// threshold never blocks a decisive cut). The strong arm's one exception is
+// kStrongCutRefractoryFrames: the single frame after an accepted reset, where a second
+// wipe changes nothing.
 enum class Strength {
     None,       // the frames correspond; history continues
     Histogram,  // weak arm: a moderate residual plus a collapsed luma histogram
@@ -46,6 +48,74 @@ enum class Strength {
 inline constexpr double kResidualStrong = 0.30;    // correspondence failed outright
 inline constexpr double kResidualWeak = 0.10;      // more than a pan, less than a certainty
 inline constexpr double kHistogramOverlap = 0.85;  // luma distribution no longer the same scene
+
+// The two pieces of evidence a caller with a correspondence stage has and the residual
+// alone cannot express. Measured on the labelled corpus (tools/benchmark/cutlab.py,
+// 2026-11-30) where the shipped criterion scored P/R/F1 0.571 on the synthetic set - three
+// misses and three false positives, all three findings the same two numbers settle.
+//
+// STRUCTURE. Normalized cross-correlation of the two analysis grids after the global
+// shift, in [-1,1], 1 meaning the same picture. It is invariant to gain and offset, which
+// is exactly what a flash and an exposure step change: the frames stay the same picture,
+// only brighter. The luma residual and the histogram cannot separate those from a cut -
+// a gain moves a distribution - so a weak-arm fire whose grids still correlate this
+// strongly is vetoed. The corpus: `flash-exposure` reads +0.950/+0.956/+0.962 at the two
+// false positives and the frame between them, while every real cut reads -0.16..+0.23 and
+// every `cuts-similar` cut -0.31..-0.49. 0.90 sits in a gap of 0.67 with no corpus frame
+// anywhere near it.
+//
+// SIMILAR SHOTS. A cut between two shots that share a luma histogram is the pair the
+// residual family cannot see: 0.185-0.213 residual is under the strong arm and 0.88-0.98
+// overlap vetoes the weak one. What separates it from a pan is that it is decorrelated on
+// both scales - globally (structure below 0) and locally (most of the cells that had
+// something to explain failed to match). The fraction is over those active cells, not
+// over the whole lattice: a frame that is mostly flat would otherwise dilute its way
+// under any threshold, which is exactly the dark-shot cut this arm exists to see.
+//
+// The corpus, over every pair that reaches the weak residual floor with overlap >= 0.85
+// (the only regime where the shipped criterion abstains): the three `cuts-similar` cuts
+// read failed 0.77-0.81 and structure -0.31..-0.49; the fourteen eligible frames of
+// `cuts-motion` - pans inside and just after its shots, where motion blur makes cells
+// fail - read failed up to 0.598 but structure +0.686 at the worst of them. So in this
+// corpus the correlation is the separator and the fraction is a second condition; it is
+// there for the cases the corpus has no instance of, where a scale or rotation change
+// defeats the translation-only global search and drives structure down while the local
+// block match still succeeds. Its threshold is therefore deliberately loose: it has to
+// admit a real similar cut with room, not to separate the pans, which structure already
+// does by a margin of a whole correlation point.
+inline constexpr double kStructureSamePicture = 0.90;
+inline constexpr double kSimilarCutFailedFraction = 0.45;
+inline constexpr double kSimilarCutStructureMax = 0.0;
+// A cell counts as "active" for the fraction above only if standing still already cost
+// it something: a flat cell has nothing to explain and must not dilute the fraction.
+inline constexpr float kActiveCellCost = 0.08f;
+// A cell's match failed when the winner's cost did not come in under this fraction of
+// standing still - i.e. the search found something only marginally better than no
+// prediction at all. 0.80 is cutlab.py's swept point for the family (cutmirror.py).
+inline constexpr float kCellMatchRatio = 0.80f;
+
+// Frames of clearance a Residual-strength fire needs from the previous accepted reset.
+// 2 withholds the frame immediately after an accepted reset and nothing else.
+//
+// This is the one place the "a decisive cut is never withheld" rule bends, and it is
+// narrow on purpose: after a reset the history is already empty, so a second reset one
+// frame later adds a second forced current frame and nothing else. `cuts-motion` frame 90
+// cuts into a cellular automaton whose first generation step at frame 91 reads residual
+// 0.3739 / overlap 0.1282 - the documented over-reset. A shot one frame long does not
+// exist, so a window of 2 cannot withhold a real cut; every other clip in the corpus is
+// unchanged by it.
+inline constexpr uint32_t kStrongCutRefractoryFrames = 2;
+
+// Everything the classifier reads that the residual and the histogram do not carry.
+// Defaulted to "no cell evidence": the fraction is 0 and the structure sentinel is below
+// every threshold, so a caller without a correspondence stage (the frame-generation pass)
+// gets the residual family and nothing else, exactly as before. A sentinel rather than 0
+// because a measured correlation of 0 is a real reading - it is what a decorrelated pair
+// gives - and must not be confused with "nobody measured this".
+struct CellEvidence {
+    double failedFraction = 0.0;
+    double structure = -2.0;
+};
 
 // The weak arm's minimum interval. It exists because a transient - a flash, an exposure
 // step - fires the weak arm twice, once going in and once coming back out, and per DLSS
@@ -121,17 +191,54 @@ struct Thresholds {
 };
 
 inline constexpr Strength Classify(double residual, double histogramOverlap,
+                                   const CellEvidence& cells,
                                    const Thresholds& thresholds) noexcept
 {
     if (residual > thresholds.residualStrong) return Strength::Residual;
-    if (residual > thresholds.residualWeak && histogramOverlap < thresholds.histogramOverlap)
+    // Nothing moved enough to be worth a correspondence question.
+    if (!(residual > thresholds.residualWeak)) return Strength::None;
+    if (histogramOverlap < thresholds.histogramOverlap) {
+        // The distribution moved, so the residual decides - unless the pictures still
+        // correlate, which is what an exposure change does and a cut does not.
+        if (cells.structure >= kStructureSamePicture) return Strength::None;
+        return Strength::Histogram;
+    }
+    // The distribution is unchanged, so the histogram abstains: the shipped criterion is
+    // silent on this pair whatever happens next. This arm is the only thing that speaks.
+    if (cells.failedFraction > kSimilarCutFailedFraction && cells.structure < kSimilarCutStructureMax)
         return Strength::Histogram;
     return Strength::None;
+}
+
+inline constexpr Strength Classify(double residual, double histogramOverlap,
+                                   const Thresholds& thresholds) noexcept
+{
+    return Classify(residual, histogramOverlap, CellEvidence{}, thresholds);
+}
+
+inline constexpr Strength Classify(double residual, double histogramOverlap,
+                                   const CellEvidence& cells) noexcept
+{
+    return Classify(residual, histogramOverlap, cells, Thresholds{});
 }
 
 inline constexpr Strength Classify(double residual, double histogramOverlap) noexcept
 {
     return Classify(residual, histogramOverlap, Thresholds{});
+}
+
+// Whether a fire of this strength has to be withheld because the last accepted reset is
+// too close. The weak arm's window is a duration (MinFramesBetweenCuts); the strong arm
+// gets one fixed frame of clearance and no more - see kStrongCutRefractoryFrames.
+inline constexpr bool WithheldByRefractory(Strength strength, uint32_t framesSinceCut,
+                                           uint32_t weakWindow) noexcept
+{
+    switch (strength) {
+    case Strength::None: return false;
+    case Strength::Histogram: return framesSinceCut < weakWindow;
+    case Strength::Residual: return framesSinceCut < kStrongCutRefractoryFrames;
+    }
+    return false;
 }
 
 // The user-facing ladder over the criterion above (P2.12). SVP users ask both for

@@ -129,6 +129,7 @@ uint32_t FfxFormatFromDxgi(DXGI_FORMAT format)
         case DXGI_FORMAT_R10G10B10A2_UNORM:  return FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM;
         case DXGI_FORMAT_R32_FLOAT:          return FFX_API_SURFACE_FORMAT_R32_FLOAT;
         case DXGI_FORMAT_R16G16_FLOAT:       return FFX_API_SURFACE_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R8_UNORM:           return FFX_API_SURFACE_FORMAT_R8_UNORM;
         default:                             return FFX_API_SURFACE_FORMAT_UNKNOWN;
     }
 }

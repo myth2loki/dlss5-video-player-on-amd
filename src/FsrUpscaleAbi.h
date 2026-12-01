@@ -63,6 +63,10 @@ using fsr_fg::ffxDispatchDescHeader;
 // ffx_api.h: Query descriptors start with the same two-field header. The frame
 // generation never queries anything, so this alias is declared here.
 using ffxQueryDescHeader = fsr_fg::ffxApiHeader;
+// ffxConfigureDescHeader is another typedef of the same two-field header in
+// ffx_api.h. The frame generation's local ABI never needed the name; the
+// upscale key/value configure descriptor does.
+using ffxConfigureDescHeader = fsr_fg::ffxApiHeader;
 using fsr_fg::FfxApiDimensions2D;
 using fsr_fg::FfxApiResource;
 using fsr_fg::FfxApiResourceDescription;
@@ -98,6 +102,18 @@ using fsr_fg::FfxApiResourceDescription;
     FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x0a)
 #define FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION \
     FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x0b)
+#define FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE \
+    FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x07)
+
+// ffx_upscale.h enum FfxApiConfigureUpscaleKey. These are the development
+// knobs the vendor documents for reactive-mask bring-up; "the float value is
+// casted from void* ptr" means ptr is the ADDRESS of a float (confirmed by
+// ffxFsr3UpscalerSetConstant in the SDK), not the bits themselves.
+#define FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR            0u
+#define FFX_API_CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE         1u
+#define FFX_API_CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE        2u
+#define FFX_API_CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME 3u
+#define FFX_API_CONFIGURE_UPSCALE_KEY_FMINDISOCCLUSIONACCUMULATION 4u
 
 // ffx_upscale.h enum FfxApiUpscaleQualityMode - the per-dimension ratios the
 // vendor asks applications to expose under these names. A video player does
@@ -236,6 +252,42 @@ struct ffxQueryDescUpscaleGetResourceRequirements {
     uint64_t optional_resources;
 };
 
+// ffx_upscale.h struct ffxConfigureDescUpscaleKeyValue. Deliberately complete:
+// u64 sits between key and ptr, so omitting it would move ptr by eight bytes
+// and the runtime would dereference the wrong float.
+struct ffxConfigureDescUpscaleKeyValue {
+    ffxConfigureDescHeader header;
+    uint64_t key;
+    uint64_t u64;
+    void* ptr;
+};
+
+// ffx_api.h: provider/version introspection. The signed DLL contains several
+// upscaler providers (the binary carries FFX_EFFECT_FSR3UPSCALER,
+// FFX_EFFECT_FSR4UPSCALER and ffxProvider_FSR4_Int8 symbols). Querying the
+// active provider is what separates "the API does not support reactive" from
+// "this context selected a provider that ignores reactive".
+#define FFX_API_QUERY_DESC_TYPE_GET_VERSIONS            4u
+#define FFX_API_DESC_TYPE_OVERRIDE_VERSION              5u
+#define FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION    6u
+struct ffxQueryDescGetVersions {
+    ffxQueryDescHeader header;
+    uint64_t createDescType;
+    void* device;
+    uint64_t* outputCount;
+    uint64_t* versionIds;
+    const char** versionNames;
+};
+struct ffxOverrideVersion {
+    ffxApiHeader header;
+    uint64_t versionId;
+};
+struct ffxQueryGetProviderVersion {
+    ffxQueryDescHeader header;
+    uint64_t versionId;
+    const char* versionName;
+};
+
 // The API version this declaration set was taken from. CreateContext refuses
 // what it does not recognise, so a DLL from a different SDK fails here rather
 // than misreading a descriptor.
@@ -327,6 +379,21 @@ static_assert(sizeof(ffxQueryDescUpscaleGetJitterOffset) ==
 static_assert(sizeof(ffxQueryDescUpscaleGetJitterPhaseCount) ==
                   sizeof(::ffxQueryDescUpscaleGetJitterPhaseCount),
               "ffxQueryDescUpscaleGetJitterPhaseCount drifted from the SDK");
+static_assert(sizeof(ffxConfigureDescUpscaleKeyValue) ==
+                  sizeof(::ffxConfigureDescUpscaleKeyValue) &&
+              offsetof(ffxConfigureDescUpscaleKeyValue, key) ==
+                  offsetof(::ffxConfigureDescUpscaleKeyValue, key) &&
+              offsetof(ffxConfigureDescUpscaleKeyValue, u64) ==
+                  offsetof(::ffxConfigureDescUpscaleKeyValue, u64) &&
+              offsetof(ffxConfigureDescUpscaleKeyValue, ptr) ==
+                  offsetof(::ffxConfigureDescUpscaleKeyValue, ptr),
+              "ffxConfigureDescUpscaleKeyValue drifted from the SDK");
+static_assert(sizeof(ffxQueryDescGetVersions) == sizeof(::ffxQueryDescGetVersions),
+              "ffxQueryDescGetVersions drifted from the SDK");
+static_assert(sizeof(ffxOverrideVersion) == sizeof(::ffxOverrideVersion),
+              "ffxOverrideVersion drifted from the SDK");
+static_assert(sizeof(ffxQueryGetProviderVersion) == sizeof(::ffxQueryGetProviderVersion),
+              "ffxQueryGetProviderVersion drifted from the SDK");
 static_assert(kApiVersion == FFX_UPSCALER_VERSION,
               "the transcribed version macro disagrees with the SDK's");
 } // namespace fsr_up

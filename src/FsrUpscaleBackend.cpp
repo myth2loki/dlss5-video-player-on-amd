@@ -20,8 +20,11 @@
 
 #include "FsrFrameGenAbi.h"
 #include "FsrUpscaleAbi.h"
+#include "Log.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
@@ -41,13 +44,17 @@ namespace fs = std::filesystem;
 using fsr_fg::ffxContext;
 using fsr_fg::ffxCreateBackendDX12Desc;
 using fsr_fg::kFfxReturnOk;
+using fsr_fg::PfnFfxConfigure;
 using fsr_fg::PfnFfxCreateContext;
 using fsr_fg::PfnFfxDestroyContext;
 using fsr_fg::PfnFfxDispatch;
+using fsr_fg::PfnFfxQuery;
 
+using fsr_up::ffxConfigureDescUpscaleKeyValue;
 using fsr_up::ffxCreateContextDescUpscale;
 using fsr_up::ffxCreateContextDescUpscaleVersion;
 using fsr_up::ffxDispatchDescUpscale;
+using fsr_up::ffxQueryDescUpscaleGetResourceRequirements;
 using fsr_up::kApiVersion;
 
 namespace {
@@ -112,6 +119,46 @@ void FFX_API UpscaleMessage(uint32_t type, const wchar_t* message)
 PfnFfxCreateContext g_createContext = nullptr;
 PfnFfxDestroyContext g_destroyContext = nullptr;
 PfnFfxDispatch g_dispatch = nullptr;
+PfnFfxConfigure g_configure = nullptr;
+PfnFfxQuery g_query = nullptr;
+
+// One line is enough: the first frame with a reactive resource says exactly
+// what the runtime was handed. The renderer's own log already proves the mask
+// texture was generated and transformed; this closes the last gap between
+// "the mask is nontrivial" and "the effect received it".
+std::atomic<uint32_t> g_loggedReactiveResource{0};
+
+bool ConfigureUpscaleConstant(void** context, uint64_t key, float value,
+                              const char* name)
+{
+    if (!g_configure || !context || !*context) return false;
+    ffxConfigureDescUpscaleKeyValue desc{};
+    desc.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
+    desc.header.pNext = nullptr;
+    desc.key = key;
+    desc.u64 = 0;
+    // The SDK dereferences this pointer when it applies the constant; a local
+    // is safe because Configure copies the value before it returns.
+    desc.ptr = &value;
+    const int32_t rc = g_configure(context, &desc.header);
+    if (rc != kFfxReturnOk) {
+        LOG("FSR 4 upscaler: ffxConfigure(" << name << ") returned 0x"
+            << std::hex << static_cast<uint32_t>(rc) << std::dec << ".");
+        return false;
+    }
+    LOG("FSR 4 upscaler override " << name << "=" << value << ".");
+    return true;
+}
+
+bool ReadFloatEnv(const wchar_t* name, float minimum, float maximum, float* out)
+{
+    wchar_t value[32]{};
+    if (!out || GetEnvironmentVariableW(name, value, 32) == 0) return false;
+    const float parsed = static_cast<float>(_wtof(value));
+    if (!std::isfinite(parsed)) return false;
+    *out = std::clamp(parsed, minimum, maximum);
+    return true;
+}
 
 template <typename Descriptor>
 fsr_fg::ffxApiHeader* NextHeader(Descriptor& descriptor)
@@ -203,6 +250,15 @@ bool FsrUpscaleBackend::LoadRuntime()
         m_module = nullptr;
         return false;
     }
+    // Optional in the sense that an older runtime can omit them: Create and
+    // Dispatch are enough to render. Query is how the runtime declares whether
+    // it consumes the reactive mask, and Configure is how the documented
+    // reactiveness constants are set; both are logged so a no-op A/B has a
+    // machine-level explanation instead of a guess.
+    g_query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(m_module, "ffxQuery"));
+    g_configure = reinterpret_cast<PfnFfxConfigure>(GetProcAddress(m_module, "ffxConfigure"));
+    LOG("FSR 4 upscaler runtime exports ffxQuery=" << static_cast<int>(g_query != nullptr)
+        << " ffxConfigure=" << static_cast<int>(g_configure != nullptr) << ".");
     m_lastError = 0;
     m_lastDetail.clear();
     return true;
@@ -270,6 +326,103 @@ bool FsrUpscaleBackend::CreateContext(ID3D12Device* device)
                        L" (" + what + L").";
         return false;
     }
+
+    // Which provider did this context actually get? The signed DLL ships both
+    // FSR3 and FSR4 (and FSR4-Int8) providers; FSR3's own query declares the
+    // reactive mask optional, FSR4's does not. Without this line the two are
+    // indistinguishable from the outside.
+    if (g_query) {
+        fsr_up::ffxQueryGetProviderVersion provider{};
+        provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        provider.header.pNext = nullptr;
+        if (g_query(&m_context, &provider.header) == kFfxReturnOk) {
+            LOG("FSR 4 upscaler active provider: id=" << provider.versionId
+                << " name=" << (provider.versionName ? provider.versionName : "(null)") << ".");
+        }
+        fsr_up::ffxQueryDescGetVersions versions{};
+        versions.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+        versions.header.pNext = nullptr;
+        versions.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+        versions.device = device;
+        uint64_t count = 0;
+        versions.outputCount = &count;
+        if (g_query(nullptr, &versions.header) == kFfxReturnOk && count > 0 && count <= 16) {
+            std::vector<uint64_t> ids(count);
+            std::vector<const char*> names(count);
+            versions.versionIds = ids.data();
+            versions.versionNames = names.data();
+            if (g_query(nullptr, &versions.header) == kFfxReturnOk) {
+                for (uint64_t i = 0; i < count; ++i) {
+                    fsr_up::ffxOverrideVersion override{};
+                    // The QUERY is the root descriptor and the version
+                    // override hangs off its pNext - not the other way round.
+                    // Chaining it backwards returns FFX_API_RETURN_ERROR_*
+                    // for every version and proves nothing about capability.
+                    fsr_up::ffxQueryDescUpscaleGetResourceRequirements req{};
+                    req.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS;
+                    override.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+                    override.versionId = ids[i];
+                    override.header.pNext = nullptr;
+                    req.header.pNext = &override.header;
+                    const int32_t versionQueryRc = g_query(nullptr, &req.header);
+                    LOG("FSR 4 upscaler version[" << i << "] id=" << ids[i]
+                        << " name=" << (names[i] ? names[i] : "(null)")
+                        << " query=" << versionQueryRc << " optional=0x" << std::hex
+                        << req.optional_resources << std::dec << ".");
+                }
+            }
+        }
+    }
+
+    // Ask, rather than infer from a byte-identical A/B: if the signed runtime
+    // does not advertise the reactive-mask input under this context, no amount
+    // of mask generation can change the upscaler output.
+    if (g_query) {
+        ffxQueryDescUpscaleGetResourceRequirements requirements{};
+        requirements.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS;
+        requirements.header.pNext = nullptr;
+        const int32_t queryRc = g_query(&m_context, &requirements.header);
+        if (queryRc != kFfxReturnOk) {
+            LOG("FSR 4 upscaler: resource-requirements query returned 0x"
+                << std::hex << static_cast<uint32_t>(queryRc) << std::dec << ".");
+        } else {
+            LOG("FSR 4 upscaler resource requirements: required=0x" << std::hex
+                << requirements.required_resources << " optional=0x"
+                << requirements.optional_resources << std::dec
+                << " reactive="
+                << ((requirements.optional_resources &
+                     FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK) != 0u)
+                << " transparencyComposition="
+                << ((requirements.optional_resources &
+                     FFX_API_QUERY_RESOURCE_INPUT_TRANSPARENCYCOMPOSITION) != 0u)
+                << ".");
+        }
+    }
+
+    // Bring-up overrides. They are off unless the A/B script sets them, so the
+    // shipped path keeps the vendor defaults. fReactivenessScale is the
+    // documented knob for "does a reactive mask have any traction"; lowering
+    // accumulationAddedPerFrame is the documented way to make near-1 reactive
+    // pixels avoid history. Both are deliberately exposed as raw floats here
+    // so a forced test can be made unambiguous.
+    float value = 0.0f;
+    if (ReadFloatEnv(L"DLSS5_FSR4_FVELOCITY", 0.0f, 1.0f, &value))
+        ConfigureUpscaleConstant(&m_context, FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR,
+                                 value, "fVelocityFactor");
+    if (ReadFloatEnv(L"DLSS5_FSR4_REACTIVENESS_SCALE", 0.0f, 100.0f, &value))
+        ConfigureUpscaleConstant(&m_context, FFX_API_CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE,
+                                 value, "fReactivenessScale");
+    if (ReadFloatEnv(L"DLSS5_FSR4_FSHADINGCHANGE_SCALE", 0.0f, 100.0f, &value))
+        ConfigureUpscaleConstant(&m_context, FFX_API_CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE,
+                                 value, "fShadingChangeScale");
+    if (ReadFloatEnv(L"DLSS5_FSR4_ACCUMULATION_ADDED", 0.0f, 1.0f, &value))
+        ConfigureUpscaleConstant(&m_context,
+                                 FFX_API_CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME,
+                                 value, "fAccumulationAddedPerFrame");
+    if (ReadFloatEnv(L"DLSS5_FSR4_MIN_DISOCCLUSION_ACCUMULATION", -1.0f, 1.0f, &value))
+        ConfigureUpscaleConstant(&m_context,
+                                 FFX_API_CONFIGURE_UPSCALE_KEY_FMINDISOCCLUSIONACCUMULATION,
+                                 value, "fMinDisocclusionAccumulation");
     return true;
 }
 
@@ -404,7 +557,8 @@ bool FsrUpscaleBackend::Initialize(ID3D12Device* device, uint32_t renderW, uint3
 
 bool FsrUpscaleBackend::Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource* color,
                                  ID3D12Resource* output, bool reset, float frameTimeMs,
-                                 ID3D12Resource* depthGuide, ID3D12Resource* motionGuide)
+                                 ID3D12Resource* depthGuide, ID3D12Resource* motionGuide,
+                                 ID3D12Resource* reactiveGuide)
 {
     if (!m_context || !g_dispatch || m_failed) return false;
 
@@ -429,10 +583,21 @@ bool FsrUpscaleBackend::Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource*
                                 FFX_API_RESOURCE_STATE_COMPUTE_READ);
     dispatch.exposure = fsr_fg::GetResourceDX12(m_exposure.Get(),
                                                 FFX_API_RESOURCE_STATE_COMPUTE_READ);
-    // Absent, which the API spells as an empty resource: with a flat depth and
-    // zero motion there is nothing to mark reactive, and FSR's own shading-
-    // change term is what then keeps history off pixels that moved.
-    dispatch.reactive = fsr_fg::FfxApiResource{};
+    // Optional. The shipped arm leaves it absent; the A/B arm hands over the
+    // renderer's R8 reprojection-SAD field in the same compute-readable
+    // state as the depth and motion guides.
+    dispatch.reactive = reactiveGuide
+        ? fsr_fg::GetResourceDX12(reactiveGuide, FFX_API_RESOURCE_STATE_COMPUTE_READ)
+        : fsr_fg::FfxApiResource{};
+    if (reactiveGuide && g_loggedReactiveResource.fetch_add(1u) == 0u) {
+        const auto& d = dispatch.reactive.description;
+        LOG("FSR 4 dispatch reactive resource: resource="
+            << dispatch.reactive.resource << " state=0x" << std::hex
+            << dispatch.reactive.state << std::dec << " type=" << d.type
+            << " format=" << d.format << " size=" << d.width << "x" << d.height
+            << " mips=" << d.mipCount << " flags=0x" << std::hex << d.flags
+            << " usage=0x" << d.usage << std::dec << ".");
+    }
     dispatch.transparencyAndComposition = fsr_fg::FfxApiResource{};
     dispatch.output = fsr_fg::GetResourceDX12(output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS,
                                               FFX_API_RESOURCE_USAGE_UAV);
@@ -484,4 +649,11 @@ void FsrUpscaleBackend::Shutdown()
         FreeLibrary(m_module);
         m_module = nullptr;
     }
+    // These point into the module that was just unloaded; leaving them behind
+    // would make a later Initialize call jump into unmapped memory.
+    g_createContext = nullptr;
+    g_destroyContext = nullptr;
+    g_dispatch = nullptr;
+    g_configure = nullptr;
+    g_query = nullptr;
 }

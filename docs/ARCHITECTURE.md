@@ -305,6 +305,23 @@ wherever no flow engine exists, NVOFA is NVIDIA's refinement of the same guide, 
 merging them into one implementation would spend three things that only the engine
 has on cards that do have it.
 
+The shared surface is not the final field: `PSNvofMotion` expands the estimator's
+block vectors into the render-size `R16G16_FLOAT` motion texture that FSR 4 reads,
+with a nearest fetch and, on the FFX arm, two optional refinements: a colour-gated
+four-cell tent (`DLSS5_NVOF_RESOLVE_EDGE`) and a residual-scored selection over the
+four neighbouring cells, their blend and zero (`DLSS5_NVOF_RESOLVE_SELECT`), plus a
+parabolic sub-pixel refinement of the winner (`DLSS5_NVOF_SELECT_SUB`) - all default
+off. The CPU grid's own expansion pass is a fallback that the GPU field overwrites.
+All of these were measured on the field the upscaler consumes; `docs/BENCHMARK.md`
+records the numbers and the reasons. Three findings from film rather than fixtures
+are what keep the switches off: the visible staircase is quantisation in
+FidelityFX's own field, not a resampling artifact; selection plus sub-pixel takes a
+quarter off the warp residual while making the field 29 % less stable between
+frames; and an improved field still lands inside a hundredth of the same output,
+with high band up and mid band, detail and flicker down. A pixel the selection left
+standing still is never refined, because three residual samples on still content
+differ only by noise and a parabola through them invents motion.
+
 Subpixel resolution is the one that cannot be bought back. NVOFA returns
 thirty-seconds of a pixel; FidelityFX stores whole ones, because its search is
 integer-SAD over an 8x8 grid. Measured against a synthetic pan the compute field is
@@ -317,15 +334,12 @@ into every card's.
 The other two differences are recoverable, and were weighed rather than overlooked:
 
 - **The zero-motion test** reads the pair the field was measured on at t3/t4. The
-  player owns both frames and can bind them itself - one extra
-  `B8G8R8A8_UNORM` copy of the previous decoded frame, about 8 MB per frame at
-  1080p, and roughly twenty lines in the resolve path - which restores the gate
-  without touching the technique. It is left unwired because the test exists for
-  the engine's subpixel dither: a held frame came back with a field on 47 % of its
-  pixels, and an integer search has zero itself among its candidates, so there may
-  be nothing to gate. That expectation is untested on this arm; if the compute
-  field ever shows motion on frames that did not move, the copy above is how the
-  gate comes back.
+  player now keeps both: one `B8G8R8A8_UNORM` copy of the previous decoded frame per
+  frame, which is also what the residual-scored selection compares against. The copy
+  is taken only when one of those arms is switched on. The test itself stays off,
+  because it was measured and has nothing to do here: on 72 identical frames
+  FidelityFX returned exactly zero on every pixel (`max|v| = 0.000`), against
+  NVOFA's 0.35 px on 47 % of a still (see `docs/BENCHMARK.md`).
 - **The round-trip gate** needs a reverse field, and FidelityFX estimates forward
   only. The second direction would mean a second dispatch of the whole technique
   per frame plus a second set of pyramid resources, for a mask whose value on real
@@ -493,21 +507,36 @@ rate and cut precision/recall describe the field the guide generator actually
 solves on, and a threshold swept in Python transfers to the runtime without a
 second calibration. On the 22 frame-verified cuts in the corpus's real footage
 the shipped 0.30 / 0.10 / 0.85 criterion finds every one, with no false positive
-and no over-reset; its errors are on the synthetic clips, where it misses cuts
-between shots that share a luma histogram, takes a flash for a cut and takes one
-reset too many on `cuts-motion`. The scale-free alternative - compare the winner
-against the zero-displacement cost `EstimateFlow` already discards and decide on
-the fraction of cells whose match failed - was implemented in the mirror and
-swept beside the shipped shape. It scores better on the pooled corpus only
-through the synthetic half and misses two of the 22 real cuts, so the criterion
-stands and the fraction lives in the harness as the measurement that justified
-leaving it alone (`docs/BENCHMARK.md`). The consequence when changing the
-generator: `AnalysisGrid`, `DownsampleLuma`, `ClassifySceneCut` and
+and no over-reset. The scale-free alternative - compare the winner against the
+zero-displacement cost `EstimateFlow` already discards and decide on the fraction
+of cells whose match failed - was implemented in the mirror and swept beside the
+shipped shape. As a *replacement* it scores better on the pooled corpus only
+through the synthetic half and misses two of the 22 real cuts, so the residual
+family stayed the criterion (`docs/BENCHMARK.md`).
+
+Its three synthetic-only errors were closed on 2026-11-30 without moving any of
+those three thresholds, by adding the two things the residual and the histogram
+cannot express (`scene_cut::CellEvidence` in `SceneCut.h`). Structure correlation -
+the normalised cross-correlation of the two grids after the global shift - is
+invariant to gain and offset, so it reads high for a flash or an exposure step and
+vetoes that weak-arm fire. The same number, read the other way (below zero, i.e.
+decorrelated), together with the *fraction of active cells that failed to match* -
+the survey candidate's own evidence, now used as an extra arm rather than as a
+replacement - is what sees a cut between two shots that share a histogram, which
+is the one regime where the histogram gate abstains by construction. A third,
+much narrower change gives the strong arm one frame of clearance after an accepted
+reset, which removes the double reset on `cuts-motion` frame 91 while keeping the
+"a decisive cut fires" rule for every other frame. Labelled corpus: P/R/F1
+0.571 -> 1.000 on the synthetic nine, 1.000 -> 1.000 on the real three, no
+over-reset anywhere. The consequence when changing the generator: `AnalysisGrid`,
+`DownsampleLuma`, `ClassifySceneCut`, `StructureCorrelation` and
 `MinFramesBetweenCuts` have a second reader, and it is Python.
 
 Those thresholds are the **Default** rung of the **Scene cuts** setting
 (`scene_cut::Sensitivity` in `SceneCut.h`). **More sensitive** lowers the strong
-arm to 0.18, which catches cuts between shots that share a histogram;
+arm to 0.18, which catches a similar-shot cut however little of it fails to match -
+the Default rung reaches that class through the similar-shot arm, which needs the
+cells to fail as well;
 **Less sensitive** raises it to 0.40, which moves every real cut onto the
 debounced weak arm; **Off** takes no cut from image evidence at all while
 declared resets still apply. The rung travels as `TemporalSettings` - one

@@ -114,11 +114,13 @@ int main() {
     CHECK(compiles("VS","vs_5_1"));
     CHECK(compiles("PSNvofMotion","ps_5_1"));
 
-    // The zero-motion test's contract with the renderer (w4-sr): eight root constants,
-    // the eighth switching the test on, and the engine's two input frames at t3/t4
-    // through the table the renderer binds at RootOverlay. A constant the shader
-    // dropped or a register it moved would leave the test silently off - the flow
-    // engine's fixed field on a still frame then decays Super Resolution again.
+    // The resolve pass's contract with the renderer: thirteen root constants - the eighth
+    // switches the zero-motion test, the ninth the joint-bilateral expansion, the tenth
+    // its colour tolerance, the eleventh the residual-scored selection (2 and 3 are its
+    // diagnostic arms), the twelfth that arm's length bias and the thirteenth its
+    // sub-pixel refinement - and the source pair at t3/t4 through the table the renderer
+    // binds at RootOverlay. A constant the shader dropped or a register it moved would
+    // leave a test silently off.
     {
         ID3DBlob* code = nullptr;
         ID3DBlob* errors = nullptr;
@@ -136,6 +138,24 @@ int main() {
             CHECK(SUCCEEDED(reflection->GetConstantBufferByName("Params")->GetVariableByName("ZeroMotionTest")->GetDesc(&zero)));
             CHECK_EQ(28u, zero.StartOffset);
             CHECK((zero.uFlags & D3D_SVF_USED) != 0);
+            D3D12_SHADER_VARIABLE_DESC edge{};
+            CHECK(SUCCEEDED(reflection->GetConstantBufferByName("Params")->GetVariableByName("EdgeAware")->GetDesc(&edge)));
+            CHECK_EQ(32u, edge.StartOffset);
+            CHECK((edge.uFlags & D3D_SVF_USED) != 0);
+            // The residual-scored arm and its bias. The bias is separately addressable
+            // because it is the one number that decides whether a real six-pixel move
+            // beats standing still on smooth texture, and the sweep that found that out
+            // ran through this constant rather than through a rebuild.
+            D3D12_SHADER_VARIABLE_DESC select{}, bias{}, sub{};
+            CHECK(SUCCEEDED(reflection->GetConstantBufferByName("Params")->GetVariableByName("Select")->GetDesc(&select)));
+            CHECK_EQ(40u, select.StartOffset);
+            CHECK((select.uFlags & D3D_SVF_USED) != 0);
+            CHECK(SUCCEEDED(reflection->GetConstantBufferByName("Params")->GetVariableByName("SelectBias")->GetDesc(&bias)));
+            CHECK_EQ(44u, bias.StartOffset);
+            CHECK((bias.uFlags & D3D_SVF_USED) != 0);
+            CHECK(SUCCEEDED(reflection->GetConstantBufferByName("Params")->GetVariableByName("SelectSub")->GetDesc(&sub)));
+            CHECK_EQ(48u, sub.StartOffset);
+            CHECK((sub.uFlags & D3D_SVF_USED) != 0);
             D3D12_SHADER_INPUT_BIND_DESC current{}, previous{};
             CHECK(SUCCEEDED(reflection->GetResourceBindingDescByName("Current", &current)));
             CHECK(SUCCEEDED(reflection->GetResourceBindingDescByName("Previous", &previous)));

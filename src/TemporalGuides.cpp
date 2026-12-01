@@ -185,6 +185,47 @@ static float SampleBilinear(const std::vector<float>& img, float x, float y, int
     return a * (1.0f - ty) + b * ty;
 }
 
+// Normalized cross-correlation of the two grids over the region the global shift maps
+// onto itself, i.e. the same correspondence the residual is measured on.
+//
+// This is the exposure-invariant half of the scene-cut evidence (SceneCut.h). It is
+// computed here, on the analysis grid, and not on the source pixels, because the decision
+// it feeds is the one the residual is measured for - and because a 160x90 grid costs
+// nothing where 2 million source pixels per frame would not be free.
+//
+// Returns 1.0 when the overlap is too small to measure or either grid is flat: an
+// unmeasurable pair is not evidence of a cut, and 1.0 means "the veto does not apply",
+// which leaves the residual arm to decide alone.
+static float StructureCorrelation(const std::vector<float>& cur, const std::vector<float>& prev,
+                                  uint32_t gw, uint32_t gh, int gx, int gy) {
+    if (gw < 8 || gh < 8 || cur.size() < size_t(gw) * gh || prev.size() < size_t(gw) * gh)
+        return 1.0f;
+    const int x0 = std::max(0, -gx), x1 = std::min(int(gw), int(gw) - gx);
+    const int y0 = std::max(0, -gy), y1 = std::min(int(gh), int(gh) - gy);
+    if (x1 - x0 < 4 || y1 - y0 < 4) return 1.0f;
+    double sa = 0.0, sb = 0.0, saa = 0.0, sbb = 0.0, sab = 0.0;
+    size_t n = 0;
+    for (int y = y0; y < y1; ++y) {
+        const float* a = cur.data() + size_t(y) * gw;
+        const float* b = prev.data() + size_t(y + gy) * gw + size_t(gx);
+        for (int x = x0; x < x1; ++x) {
+            const double va = a[x], vb = b[x];
+            sa += va; sb += vb; saa += va * va; sbb += vb * vb; sab += va * vb;
+            ++n;
+        }
+    }
+    if (!n) return 1.0f;
+    const double inv = 1.0 / double(n);
+    const double ma = sa * inv, mb = sb * inv;
+    // Covariance and variances in one pass: E[ab] - E[a]E[b]. The grids hold luma in
+    // [0,1] and n is at most ~14k, so the cancellation is far inside double precision.
+    const double cov = sab * inv - ma * mb;
+    const double va = saa * inv - ma * ma, vb = sbb * inv - mb * mb;
+    const double denominator = std::sqrt(std::max(va, 0.0) * std::max(vb, 0.0));
+    if (!(denominator > 1e-9)) return 1.0f;
+    return float(std::clamp(cov / denominator, -1.0, 1.0));
+}
+
 // Same exact early-out as PatchSadCost. This one matters more: each tap costs a bilinear
 // fetch, and the refine sweeps twenty-five sub-positions per block.
 static float PatchSadSubpixelCost(const std::vector<float>& cur, const std::vector<float>& prev,
@@ -238,8 +279,9 @@ constexpr float kRoundTripCells = 0.8f;
 void TemporalGuideGenerator::EstimateFlow(const std::vector<float>& cur, const std::vector<float>& prev,
                                            uint32_t gw, uint32_t gh,
                                            std::vector<float>& flowX, std::vector<float>& flowY,
-                                           std::vector<float>& confidence,
-                                           float& globalX, float& globalY, float& globalCost) const {
+                                           std::vector<float>& confidence, std::vector<float>& reactive,
+                                           float& globalX, float& globalY, float& globalCost,
+                                           float& failedFraction) {
     const int w = int(gw), h = int(gh);
     // First find a coarse whole-frame translation. This is especially valuable for camera pans.
     float bestGlobal = std::numeric_limits<float>::max();
@@ -296,6 +338,10 @@ void TemporalGuideGenerator::EstimateFlow(const std::vector<float>& cur, const s
     flowX.assign(size_t(gw) * gh, 0.0f);
     flowY.assign(size_t(gw) * gh, 0.0f);
     confidence.assign(size_t(gw) * gh, 0.0f);
+    // Raw reprojection SAD. FSR's reactive mask wants "how much did this pixel
+    // change after reprojection", which is exactly the block matcher's winning
+    // cost; unlike confidence it stays meaningful for static/luma-flat cells.
+    reactive.assign(size_t(gw) * gh, 0.0f);
     constexpr int localRadius = 3;
     constexpr int localSpan = 2 * localRadius + 1;
     constexpr int reverseRadius = 2;
@@ -309,9 +355,12 @@ void TemporalGuideGenerator::EstimateFlow(const std::vector<float>& cur, const s
     // only the two luma grids and writes its own disjoint 2x2 block of the output
     // fields, so the per-cell state below is all the shared state there is.
     const int totalStepsY = (h + 1) / 2;
+    // One {active, failed} pair per lattice row; see m_cellTally.
+    m_cellTally.assign(size_t(totalStepsY) * 2, 0u);
     ParallelForRanges(size_t(std::max(0, totalStepsY)), kGuideLatticeGrain, [&](size_t beginStep, size_t endStep) {
         for (size_t step = beginStep; step < endStep; ++step) {
             const int y = int(step) * 2;
+            uint32_t* tally = m_cellTally.data() + step * 2;
             for (int x = 0; x < w; x += 2) {
                 std::array<float, size_t(localSpan) * localSpan> costs{};
                 float best = std::numeric_limits<float>::max();
@@ -343,6 +392,18 @@ void TemporalGuideGenerator::EstimateFlow(const std::vector<float>& cur, const s
                     : PatchSadCost(cur, prev, x, y, 0, 0, w, h, 0.0f,
                                    std::numeric_limits<float>::infinity());
                 const float evidence = zeroCost - best;
+
+                // Did correspondence fail here? Counted over cells that had something to
+                // explain in the first place, so a flat cell cannot dilute the fraction.
+                // `best > kCellMatchRatio * zero` is the same statement as
+                // `evidence < (1 - kCellMatchRatio) * zero`, and both costs are already
+                // in hand - the standing-still one was only ever used for this difference
+                // and then discarded. Read before the subpixel refinement, so the fraction
+                // is over the same integer winner the search compared.
+                if (zeroCost > scene_cut::kActiveCellCost) {
+                    ++tally[0];
+                    if (evidence < zeroCost * (1.0f - scene_cut::kCellMatchRatio)) ++tally[1];
+                }
 
                 float fbx = 0.0f, fby = 0.0f, conf = 0.0f;
                 if (evidence >= kMotionEvidence) {
@@ -418,11 +479,20 @@ void TemporalGuideGenerator::EstimateFlow(const std::vector<float>& cur, const s
                         flowX[oi] = fbx;
                         flowY[oi] = fby;
                         confidence[oi] = conf;
+                        reactive[oi] = std::clamp(best, 0.0f, 1.0f);
                     }
                 }
             }
         }
     });
+    // Serial sum over the per-row slots, so the fraction is identical however the rows
+    // were distributed - the same reason the global search picks its winner serially.
+    uint64_t active = 0, failed = 0;
+    for (size_t step = 0; step < size_t(totalStepsY); ++step) {
+        active += m_cellTally[step * 2];
+        failed += m_cellTally[step * 2 + 1];
+    }
+    failedFraction = active ? float(double(failed) / double(active)) : 0.0f;
 }
 
 void TemporalGuideGenerator::MedianFlow(std::vector<float>& x, std::vector<float>& y,
@@ -553,39 +623,53 @@ bool TemporalGuideGenerator::Generate(const uint8_t* pixels, size_t pixelBytes,
     std::vector<float>& fx = m_flowX;
     std::vector<float>& fy = m_flowY;
     std::vector<float>& confidence = m_confidence;
+    std::vector<float>& reactive = m_reactiveGrid;
     fx.assign(size_t(gw) * gh, 0.0f);
     fy.assign(size_t(gw) * gh, 0.0f);
     confidence.assign(size_t(gw) * gh, 0.0f);
+    reactive.assign(size_t(gw) * gh, 0.0f);
     float globalX = 0.0f, globalY = 0.0f;
     // A repeat re-evaluates against the same previous distinct frame; a new
     // frame's reference is whatever was evaluated last.
     const std::vector<float>& reference = repeat ? m_prevLuma : m_lastLuma;
     bool history = reset == HistoryReset::None && m_havePrev && reference.size() == cur.size();
     float globalCost = 0.0f;
+    float failedFraction = 0.0f;
+    float structure = 1.0f;
     SceneCutStrength cutStrength = SceneCutStrength::None;
     bool cutSuppressed = false;
     float histogramOverlap = 1.0f;
     if (history) {
-        EstimateFlow(cur, reference, gw, gh, fx, fy, confidence, globalX, globalY, globalCost);
+        EstimateFlow(cur, reference, gw, gh, fx, fy, confidence, reactive, globalX, globalY, globalCost,
+                     failedFraction);
         // Judge cuts on correspondence quality plus histogram overlap, so fast
         // camera pans are not mistaken for cuts and real cuts never keep history.
         histogramOverlap = LumaHistogramIntersection(cur, reference);
+        // ...and on the two pieces of evidence those two cannot express: an
+        // exposure-invariant correlation, which separates a flash from a cut, and the
+        // share of cells whose match failed, which is what sees a cut between two shots
+        // that look alike. Both are measured on the same aligned pair the residual is.
+        structure = StructureCorrelation(cur, reference, gw, gh, int(std::lround(globalX)),
+                                         int(std::lround(globalY)));
+        const scene_cut::CellEvidence cellEvidence{double(failedFraction), double(structure)};
         // The evidence is measured and reported whatever the rung; only the verdict
         // depends on it, and Off has no thresholds to reach a verdict with.
         if (const auto thresholds = scene_cut::ThresholdsFor(m_cutSensitivity))
-            cutStrength = scene_cut::Classify(globalCost, histogramOverlap, *thresholds);
-        // The weak arm alone is not worth a history wipe this soon after the last one: a
-        // burst of near-threshold frames inside one transition would otherwise reset DLSS
+            cutStrength = scene_cut::Classify(globalCost, histogramOverlap, cellEvidence, *thresholds);
+        // A weak cut is not worth a history wipe this soon after the last one: a burst of
+        // near-threshold frames inside one transition would otherwise reset DLSS
         // repeatedly, which is exactly the artifact S3.13 warns about. A Residual-strength
-        // cut is never suppressed, matching x264/x265, where a decisive scenecut still
-        // fires inside min-keyint.
-        cutSuppressed = cutStrength == SceneCutStrength::Histogram && m_haveAcceptedCut &&
-                        m_framesSinceCut < MinFramesBetweenCuts(targetFps);
+        // cut keeps its own, far narrower clearance - the single frame after an accepted
+        // reset, where the history is already empty (kStrongCutRefractoryFrames).
+        cutSuppressed = m_haveAcceptedCut &&
+                        scene_cut::WithheldByRefractory(cutStrength, m_framesSinceCut,
+                                                        MinFramesBetweenCuts(targetFps));
         if (cutStrength != SceneCutStrength::None && !cutSuppressed) {
             history = false;
             reset = HistoryReset::Cut;
             std::fill(fx.begin(), fx.end(), 0.0f);
             std::fill(fy.begin(), fy.end(), 0.0f);
+            std::fill(reactive.begin(), reactive.end(), 0.0f);
             globalX = globalY = 0.0f;
             m_prevDepth.clear();
             m_framesSinceCut = 0;
@@ -629,9 +713,11 @@ bool TemporalGuideGenerator::Generate(const uint8_t* pixels, size_t pixelBytes,
             out.guideGridRGBA32F[o + 0] = emitMotion ? fx[i] * gridToRenderX : 0.0f;
             out.guideGridRGBA32F[o + 1] = emitMotion ? fy[i] * gridToRenderY : 0.0f;
             out.guideGridRGBA32F[o + 2] = depthGrid[i];
-            // A stays 0: the RGBA32F layout is kept because a 96-bit RGB32F
-            // texture has no guaranteed bilinear filtering, which this grid needs.
-            out.guideGridRGBA32F[o + 3] = 0.0f;
+            // A carries the raw reprojection SAD for the optional FSR 4
+            // reactive mask. A zero on frames without a usable motion history
+            // is deliberate - those frames reach FSR with reset set, so the
+            // reset owns the history flush.
+            out.guideGridRGBA32F[o + 3] = reactive[i];
         }
     }
     });
@@ -645,6 +731,8 @@ bool TemporalGuideGenerator::Generate(const uint8_t* pixels, size_t pixelBytes,
     out.sceneCutSuppressed = cutSuppressed;
     out.sceneCutResidual = globalCost;
     out.sceneCutHistogramOverlap = histogramOverlap;
+    out.sceneCutFailedFraction = failedFraction;
+    out.sceneCutStructure = structure;
     out.luminanceMeter = exposure::MeterLogAverage(cur.data(), cur.size());
     out.id = frame;
     out.id.historyGeneration = m_historyGeneration;

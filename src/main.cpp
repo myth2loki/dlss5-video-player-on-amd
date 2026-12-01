@@ -6333,14 +6333,32 @@ private:
         // Presented against what the source asks for: the ratio is the symptom a
         // viewer describes, and the budget beside it is what a frame had to fit
         // into to avoid being dropped.
+        // The `present=` above is wall time around the whole RenderFrame call and
+        // says nothing about which side of it the time went to. These three do:
+        // swap is the CPU blocked inside IDXGISwapChain::Present (DXGI turns into
+        // the frame-latency wait), wait is the CPU parked on the frame slot's fence
+        // (the GPU is behind), and gpu is the queue's own busy time between the
+        // frame's first and last mark (DLSS5_GPU_TIMING=1). Sum << present means
+        // the rest is command recording; present << budget means the display, not
+        // the machine, is setting the pace.
+        const uint64_t presentTotal=m_renderer?m_renderer->PresentNanos():0;
+        const uint64_t slotWaitTotal=m_renderer?m_renderer->RenderSlotWaitNanos():0;
+        const double perFrame=m_renderMsFrames?1.0/double(m_renderMsFrames):0.0;
+        const double swapMs=presentTotal>=m_healthPresentNanos
+            ?double(presentTotal-m_healthPresentNanos)*1e-6*perFrame:0.0;
+        const double slotWaitMs=slotWaitTotal>=m_healthSlotWaitNanos
+            ?double(slotWaitTotal-m_healthSlotWaitNanos)*1e-6*perFrame:0.0;
+        const double gpuBusyMs=m_renderer?m_renderer->LastGpuFrameMs():0.0;
         LOG("Playback health: presented="<<presentedFps<<" fps of "<<sourceFps
             <<" source fps over the last "<<elapsed<<" s; dropped="<<dropped
             <<" (total "<<m_droppedFrames<<") presented_total="<<m_cachedPresentedFrames
             <<" at "<<Position()<<" s; budget="<<(sourceFps>0.0?1000.0/sourceFps:0.0)
             <<" ms/frame; guide="<<(m_renderMsFrames?m_guideMsTotal/double(m_renderMsFrames):0.0)
             <<" ms present="<<(m_renderMsFrames?m_renderMsTotal/double(m_renderMsFrames):0.0)
-            <<" ms over "<<m_renderMsFrames<<" frames; stride=1in"<<m_presentStride<<" live="<<m_liveSession
+            <<" ms (swap="<<swapMs<<" wait="<<slotWaitMs<<" gpu="<<gpuBusyMs
+            <<" ms) over "<<m_renderMsFrames<<" frames; stride=1in"<<m_presentStride<<" live="<<m_liveSession
             <<" rendering="<<NeuralJobActive()<<" upscaling="<<UpscalingActive());
+        m_healthPresentNanos=presentTotal;m_healthSlotWaitNanos=slotWaitTotal;
         // An interval with no re-anchor in it is the session recovering, and
         // the limit exists to catch one that never does.
         m_guideMsTotal=0.0;m_renderMsTotal=0.0;m_renderMsFrames=0;
@@ -6351,6 +6369,14 @@ private:
     }
     static constexpr size_t kGpuFrameSampleCapacity=128;
     static constexpr double kGpuSchedulerHealthSeconds=2.0;
+    // Misleading name: this is a CPU wall-clock sample, not a GPU timestamp.
+    // Callers pass guideMs+renderMs, both measured with steady_clock around the
+    // playback thread's RenderFrame() call. That window includes command
+    // recording, texture uploads, the frame-slot fence wait, the blocking
+    // FidelityFX frame-generation island, output-dump writes when enabled, and
+    // Present() CPU time - but NOT this frame's GPU execution: ExecuteCommandLists
+    // only submits, and the CPU does not wait for the GPU to finish the frame.
+    // For actual GPU time use DLSS5_GPU_TIMING's queue timestamp marks instead.
     void RecordGpuFrameMs(double milliseconds){
         if(!(milliseconds>=0.0)||!std::isfinite(milliseconds))return;
         m_gpuFrameMs[m_gpuFrameMsNext]=milliseconds;
@@ -10575,6 +10601,7 @@ private:
         const auto [guideW,guideH]=TemporalGuideGenerator::AnalysisGrid(m_decoder.Width(),m_decoder.Height(),m_decoder.FrameRate());
         ShowWindow(m_viewport,SW_SHOW); Layout();
         m_renderer=MakeD3D12Renderer();
+        m_healthPresentNanos=0;m_healthSlotWaitNanos=0;
         ConfigureRendererSource();
         // Initialize's 9th parameter is preserveSource, the 10th is captureOutput.
         // captureOutput=true reserves the 4-slot asynchronous readback ring the
@@ -10809,6 +10836,10 @@ private:
         if(ready){
             auto old=std::move(m_renderer);const HWND oldWindow=m_renderWnd;
             m_renderer=std::move(candidate->renderer);m_renderWnd=candidate->window;candidate->window=nullptr;
+            // The new renderer's stage counters start at zero; keeping the old
+            // watermark would make every later interval a negative delta and report
+            // 0 ms for the rest of the session.
+            m_healthPresentNanos=0;m_healthSlotWaitNanos=0;
             m_guides=std::move(candidate->guides);m_guideReset=false;m_dlssReset=false;
             Layout();ShowWindow(m_renderWnd,SW_SHOW);old.reset();if(oldWindow)DestroyWindow(oldWindow);
             // The target itself is not adopted here. Every caller already owns
@@ -10987,7 +11018,9 @@ private:
         if(g.sceneCut!=SceneCutStrength::None)
             LOG("Scene cut "<<(g.sceneCutSuppressed?"suppressed":"accepted")<<" during playback: strength="
                 <<(g.sceneCut==SceneCutStrength::Residual?"residual":"histogram")<<" residual="<<g.sceneCutResidual
-                <<" histogramOverlap="<<g.sceneCutHistogramOverlap<<" pts="<<f.timestamp100ns<<" history="<<m_historyGeneration);
+                <<" histogramOverlap="<<g.sceneCutHistogramOverlap
+                <<" failedFraction="<<g.sceneCutFailedFraction<<" structure="<<g.sceneCutStructure
+                <<" pts="<<f.timestamp100ns<<" history="<<m_historyGeneration);
         float ms=float(1000.0/std::max(1.0,m_decoder.FrameRate()));
         if(m_lastRenderedTs>=0 && f.timestamp100ns>m_lastRenderedTs){double d=double(f.timestamp100ns-m_lastRenderedTs)*1e-4;if(d>0.1&&d<500.0)ms=float(d);}
         // The temporal reset the renderer applies to its upscaler and to playback
@@ -11018,7 +11051,7 @@ private:
         bool ok=m_renderer->RenderFrame(f.bgra.data(),f.bgra.size(),g.guideGridRGBA32F.data(),g.guideGridRGBA32F.size()*sizeof(float),g.gridW,g.gridH,r,g.motionVectors,ms);
         const double renderMs=std::chrono::duration<double,std::milli>(Clock::now()-renderStart).count();
         m_renderMsTotal+=renderMs;
-        RecordGpuFrameMs(guideMs+renderMs);
+        RecordGpuFrameMs(guideMs+renderMs); // CPU wall-clock despite the name; see RecordGpuFrameMs.
         ++m_renderMsFrames;
         if(ok){
             RememberPlaybackFrame(f);
@@ -16743,6 +16776,9 @@ case IDM_EXPORT_STAGES:if(m_exportWorker.joinable())CancelExport();else ShowExpo
     int m_cadenceReanchors=0;bool m_cadenceReanchoredRecently=false;
     // The two halves of a presented frame, summed over a health interval.
     double m_guideMsTotal=0.0,m_renderMsTotal=0.0;uint64_t m_renderMsFrames=0;
+    // Cumulative renderer counters as of the last health line, so each line reports
+    // the interval it covers rather than the session's total.
+    uint64_t m_healthPresentNanos=0,m_healthSlotWaitNanos=0;
     // Reused by the comparison reference's NV12->BGRA pass so comparing does not
     // allocate a 14 MB buffer per frame.
     std::vector<uint8_t> m_referenceBgra;

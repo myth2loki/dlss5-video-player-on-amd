@@ -42,11 +42,17 @@ from common import CORPUS, FrameReader, load_manifest, write_json
 
 
 def extract(clip: dict, corpus: Path, cache: Path) -> list[dict]:
-    """Per-consecutive-pair features for one clip, cached on the clip's own digest."""
-    store = cache / f"{clip['name']}-{clip['digest'][:16]}.npz"
+    """Per-consecutive-pair features for one clip, cached on the clip's own digest.
+
+    ``-v2`` in the file name: the cache gained ``structure``, and a cache written before
+    that change cannot supply it - the cell grids it was derived from are gone.
+    """
+    store = cache / f"{clip['name']}-{clip['digest'][:16]}-v2.npz"
     if store.exists():
         data = np.load(store)
         return [dict(residual=float(data["residual"][i]), histogram_overlap=float(data["overlap"][i]),
+                     global_x=int(data["gx"][i]), global_y=int(data["gy"][i]),
+                     structure=float(data["structure"][i]),
                      cell_best=data["best"][i], cell_zero=data["zero"][i])
                 for i in range(data["residual"].size)]
     grid = cm.GuideGrid(clip["width"], clip["height"], clip["fps"])
@@ -61,14 +67,18 @@ def extract(clip: dict, corpus: Path, cache: Path) -> list[dict]:
     np.savez_compressed(store,
                         residual=np.array([f["residual"] for f in features], dtype=np.float64),
                         overlap=np.array([f["histogram_overlap"] for f in features], dtype=np.float64),
+                        structure=np.array([f["structure"] for f in features], dtype=np.float64),
+                        gx=np.array([f["global_x"] for f in features], dtype=np.int32),
+                        gy=np.array([f["global_y"] for f in features], dtype=np.int32),
                         best=np.stack([f["cell_best"] for f in features]),
                         zero=np.stack([f["cell_zero"] for f in features]))
     return features
 
 
 def replay(clip: dict, features: list[dict], criterion: cm.Criterion,
-           seconds_between_cuts: float = cm.MIN_SECONDS_BETWEEN_CUTS) -> cm.CutRun:
-    run = cm.CutRun(clip["fps"], criterion, seconds_between_cuts)
+           seconds_between_cuts: float = cm.MIN_SECONDS_BETWEEN_CUTS,
+           strong_refractory: int = 1) -> cm.CutRun:
+    run = cm.CutRun(clip["fps"], criterion, seconds_between_cuts, strong_refractory)
     for offset, feature in enumerate(features):
         run.decide(offset + 1, feature)  # feature i compares frame i+1 against frame i
     return run
@@ -120,12 +130,12 @@ def fmt(value, digits=3) -> str:
 def firing_table(clip: dict, run: cm.CutRun, features: list[dict]) -> list[str]:
     lines = [f"### {clip['name']}  ({len(run.evidence)} decisions, {len(run.cuts)} accepted, "
              f"{len(run.suppressed)} suppressed; truth {clip.get('cuts', [])})",
-             "| frame | arm | residual | overlap | failed frac | verdict |",
-             "|---:|---|---:|---:|---:|---|"]
+             "| frame | arm | residual | overlap | structure | failed frac | verdict |",
+             "|---:|---|---:|---:|---:|---:|---|"]
     for row in run.evidence:
         feature = features[row["frame"] - 1]
         lines.append(f"| {row['frame']} | {row['arm']} | {row['residual']:.4f} | "
-                     f"{row['histogram_overlap']:.4f} | "
+                     f"{row['histogram_overlap']:.4f} | {row['structure']:+.4f} | "
                      f"{cm.failed_fraction(feature['cell_best'], feature['cell_zero']):.4f} | "
                      f"{'suppressed' if row['suppressed'] else 'RESET'} |")
     return lines
@@ -210,8 +220,10 @@ def rank(result: dict) -> tuple:
 
 
 def evaluate(clips: list[dict], features: dict, criterion: cm.Criterion,
-             seconds_between_cuts: float = cm.MIN_SECONDS_BETWEEN_CUTS) -> dict:
-    verdicts = [judge(clip, replay(clip, features[clip["name"]], criterion, seconds_between_cuts),
+             seconds_between_cuts: float = cm.MIN_SECONDS_BETWEEN_CUTS,
+             strong_refractory: int = 1) -> dict:
+    verdicts = [judge(clip, replay(clip, features[clip["name"]], criterion, seconds_between_cuts,
+                                  strong_refractory),
                       seconds_between_cuts) for clip in clips]
     return dict(criterion=str(criterion), kind=criterion.name, window=seconds_between_cuts,
                 verdicts=verdicts, pooled=pooled(verdicts))
@@ -252,6 +264,11 @@ def main() -> int:
     parser.add_argument("--cache", type=Path, help="feature cache; default <corpus>/cutlab-cache")
     parser.add_argument("--sweep", action="store_true", help="also sweep both criteria over the labelled set")
     parser.add_argument("--ladder", action="store_true", help="also score the player's Scene cuts rungs")
+    parser.add_argument("--similar", action="store_true",
+                        help="also score the similar-shot arm, the structure veto and the "
+                             "strong-arm refractory (cm.SimilarCutCriterion)")
+    parser.add_argument("--structure-sweep", type=float, nargs="*", metavar="THRESHOLD",
+                        help="sweep the structure-veto threshold over cm.SimilarCutCriterion")
     parser.add_argument("--debounce", type=float, nargs="*", metavar="SECONDS",
                         help="sweep the minimum-interval window instead of the thresholds; "
                              "omit the values for a default bracket around the shipped one")
@@ -293,6 +310,41 @@ def main() -> int:
         p = result["pooled"]
         lines.append(f"| {result['criterion']} | {fmt(p['precision'])} | {fmt(p['recall'])} | {fmt(p['f1'])} | "
                      f"{p['false_positives']} | {p['missed']} | {p['multi_fire']} | {', '.join(p['wrong']) or 'none'} |")
+
+    similar: list[dict] = []
+    if args.similar or args.structure_sweep is not None:
+        similar = [evaluate(clips, features, cm.SimilarCutCriterion(),
+                            strong_refractory=cm.STRONG_REFRACTORY_FRAMES)]
+        lines += ["", "## The similar-shot arm, the structure veto and the strong refractory", "",
+                  f"`{similar[0]['criterion']}`, strong refractory "
+                  f"{cm.STRONG_REFRACTORY_FRAMES} (shipped comparison: {cm.ResidualCriterion()}, refractory 1).", "",
+                  "| clip | truth | fired | suppressed | missed | false pos | multi |",
+                  "|---|---|---|---|---:|---|---:|"]
+        for v in similar[0]["verdicts"]:
+            lines.append(f"| {v['clip']} | {v['expected'] or v['soft'] or '-'} | {v['fired'] or '-'} | "
+                         f"{v['suppressed'] or '-'} | {v['missed']} | {v['false_positives'] or '-'} | "
+                         f"{v['multi_fire']} |")
+        p = similar[0]["pooled"]
+        lines += ["", "| criterion | P | R | F1 | FP | missed | multi | clips wrong |",
+                  "|---|---:|---:|---:|---:|---:|---:|---|",
+                  f"| {similar[0]['criterion']} | {fmt(p['precision'])} | {fmt(p['recall'])} | "
+                  f"{fmt(p['f1'])} | {p['false_positives']} | {p['missed']} | {p['multi_fire']} | "
+                  f"{', '.join(p['wrong']) or 'none'} |"]
+
+    structure_sweep: list[dict] = []
+    if args.structure_sweep is not None:
+        thresholds = args.structure_sweep or [0.50, 0.60, 0.70, 0.80, 0.85, 0.90, 0.95]
+        structure_sweep = [evaluate(clips, features, cm.SimilarCutCriterion(structure=t),
+                                    strong_refractory=cm.STRONG_REFRACTORY_FRAMES)
+                           for t in sorted(set(thresholds))]
+        lines += ["", "## Sweep: structure-veto threshold", "",
+                  "| structure > | P | R | F1 | FP | missed | multi | clips wrong |",
+                  "|---|---:|---:|---:|---:|---:|---:|---|"]
+        for t, result in zip(sorted(set(thresholds)), structure_sweep):
+            p = result["pooled"]
+            lines.append(f"| {t:g} | {fmt(p['precision'])} | {fmt(p['recall'])} | {fmt(p['f1'])} | "
+                         f"{p['false_positives']} | {p['missed']} | {p['multi_fire']} | "
+                         f"{', '.join(p['wrong']) or 'none'} |")
 
     sweep: dict = {}
     if args.sweep:
@@ -342,6 +394,10 @@ def main() -> int:
     print("\n".join(lines))
     if args.json:
         write_json(args.json, dict(corpus=str(args.corpus), results=results,
+                                   similar=[dict(criterion=r["criterion"], verdicts=r["verdicts"],
+                                                 pooled=r["pooled"]) for r in similar],
+                                   structure_sweep=[dict(structure=r["criterion"], pooled=r["pooled"])
+                                                    for r in structure_sweep],
                                    sweep={k: [dict(criterion=r["criterion"], pooled=r["pooled"]) for r in v]
                                           for k, v in sweep.items()},
                                    ladder=[dict(rung=r["rung"], criterion=r["criterion"], pooled=r["pooled"])

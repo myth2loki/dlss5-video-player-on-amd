@@ -670,6 +670,12 @@ public:
             && (m_upscaleEngineMode == UpscaleEngineMode::Auto
                 || m_upscaleEngineMode == UpscaleEngineMode::Fsr4);
     }
+    // Whether the optional reactive mask is part of this FSR 4 dispatch. It is
+    // deliberately a separate arm from Fsr4GuidesInService: the A/B must hold
+    // motion and depth identical and change only the reactive input.
+    bool Fsr4ReactiveInService() const {
+        return m_fsr4Reactive && Fsr4GuidesInService();
+    }
     bool GuidesRequired() const {
         return DLSSEnabled() || m_debugView != DebugView::Final
             || Fsr4GuidesInService();
@@ -966,6 +972,18 @@ public:
     // GPU time between the timestamp queries bracketing the last resolved DLSS
     // Evaluate; 0 until the first evaluated frame's fence has completed.
     double LastNeuralGpuMs() const { return m_lastNeuralGpuMs; }
+    // Wall time the queue took for the last frame's whole mark run, first mark to
+    // last (DLSS5_GPU_TIMING=1); 0 when the arm is off or nothing has completed.
+    // This is GPU busy time, not the frame interval: the difference between the
+    // two is what the display is waiting for.
+    double LastGpuFrameMs() const { return m_gpuLastFrameMs; }
+    // The name of one GpuMarkCount-1 segment, for the log line that reports the
+    // means. Index order is the order the marks are recorded in.
+    static const char* GpuSegmentName(uint32_t i) {
+        static const char* const names[GpuMarkCount - 1] = {
+            "guides", "convert", "denoise+neural", "upscale(fsr4+cas)", "framegen", "present"};
+        return i < GpuMarkCount - 1 ? names[i] : "";
+    }
     // Running maximum of the adapter's local-segment CurrentUsage sampled per frame.
     uint64_t PeakLocalVideoMemoryMiB() const { return m_peakLocalVideoMemoryMiB; }
     // Zeroed at the start of each job. A renderer that outlives its job - the
@@ -1091,15 +1109,38 @@ private:
     // (FP16 linear, like UpscaleSRV): what the present samples when that path
     // succeeded, so the generated and source frames take the same upscaler.
     static constexpr uint32_t GeneratedUpscaledSRV = GeneratedFrameClampedSRV + 1;
-    static constexpr uint32_t SRVCount = GeneratedUpscaledSRV + 1;
+    // The render-size reactive mask expanded from the compact guide grid's A
+    // channel, consumed only by FSR 4's optional reactive input when the A/B
+    // switch is on. A null view until the first guide pass writes it.
+    static constexpr uint32_t ReactiveSRV = GeneratedUpscaledSRV + 1;
+    // The resolve pass's joint-bilateral colour source, bound as a three-wide table
+    // at t3..t5 in place of the flow engine's input pair. Only the FFX arm uses it:
+    // the decoded frame is already BGRA8 there, and that arm has no cost or backward
+    // gate to lose. The NVOFA arm keeps its own alternating pair at NvofInputSRV.
+    static constexpr uint32_t ResolveColorSRV = ReactiveSRV + 1;
+    static constexpr uint32_t ResolveColorSRVCount = 3;
+    // The dark-region edge-preserving filter's output (SourceDenoiseShader.h): FSR 4
+    // reads it instead of SRVCPU(4) when DLSS5_SOURCE_DENOISE is on.
+    static constexpr uint32_t SourceDenoiseSRV = ResolveColorSRV + ResolveColorSRVCount;
+    // The temporal clamp behind the upscaler (PostStabilizeShader.h): its source, the
+    // previous stabilized output it reprojects, and the motion it reprojects by. The
+    // last two are adjacent because the shared root signature binds t1 and t2 as one
+    // two-wide table (RootReference).
+    static constexpr uint32_t StabSourceSRV = SourceDenoiseSRV + 1;
+    static constexpr uint32_t StabHistSRV = StabSourceSRV + 1;
+    static constexpr uint32_t StabMotionSRV = StabHistSRV + 1;
+    static constexpr uint32_t SRVCount = StabMotionSRV + 1;
     // RTV heap: FrameCount backbuffers, then [+0] DLSS colour, [+1] motion, [+2] cache
     // output, [+3] capture luma, [+4] capture chroma, [+5] decoded texture (NV12 source),
     // [+6] the composed-view capture (CaptureComposedView), [+7] and [+8] the two
     // temporal stability slots, [+9] the B8G8R8A8 composed view the readback ring
-    // copies (EnqueueComposedViewCapture).
+    // copies (EnqueueComposedViewCapture), [+10] the render-size R8 reactive mask.
     static constexpr uint32_t DecodedRTV = FrameCount + 5, ComposedRTV = FrameCount + 6;
     static constexpr uint32_t TemporalRTV = FrameCount + 7, ComposedBgraRTV = FrameCount + 9;
-    static constexpr uint32_t RTVCount = FrameCount + 10;
+    static constexpr uint32_t ReactiveRTV = FrameCount + 10;
+    static constexpr uint32_t SourceDenoiseRTV = FrameCount + 11;
+    static constexpr uint32_t StabRTV = FrameCount + 12;
+    static constexpr uint32_t RTVCount = FrameCount + 13;
     // NVIDIA's D3D12 DLSS contract expects input resources in NON_PIXEL_SHADER_RESOURCE
     // at EvaluateFeature time. Debug/presentation passes temporarily transition selected
     // resources to PIXEL_SHADER_RESOURCE and restore them before the frame ends.
@@ -1304,6 +1345,7 @@ private:
     void FollowWindowSize();
     bool ResizeSwapchain(uint32_t width, uint32_t height);
     void HarvestNeuralTimings();
+    void HarvestGpuMarks();
     // RTX VSR of the reference into m_vsrOutput, when the comparison reads it and the
     // reference, the size or the quality changed since the last one. Records onto
     // `cmd` ahead of the draw that reads it and re-binds the SRV heap NGX replaced.
@@ -1368,6 +1410,41 @@ private:
     // small vectors by comparing the pair that produced it (NVOFA keeps both
     // inputs; FidelityFX does not expose them, so this is false there).
     bool m_flowZeroMotionTest = false;
+    // Joint-bilateral expansion of the FFX 8x8 field instead of NEAREST. Off by
+    // default until the two arms are compared on the field the upscaler reads;
+    // DLSS5_NVOF_RESOLVE_EDGE is a measurement switch, not a user setting.
+    bool m_resolveEdgeAware = false;
+    float m_resolveColorSigma = 0.12f;
+    // Per-pixel selection over the four cells around a sample, their bilinear
+    // blend and "nothing moved", scored by the residual each leaves against the
+    // previous decoded frame. Where the joint-bilateral arm above *blends* by
+    // colour similarity - which measured flat, because two cells on one surface
+    // have the same colour and the weights cancel - this *chooses* by measured
+    // match, so a boundary lands on one side instead of on a weighted average of
+    // both. DLSS5_NVOF_RESOLVE_SELECT, off by default until it is measured.
+    bool m_resolveSelect = false;
+    // 1 selects; 2 and 3 are the diagnostic arms that dump the previous and the
+    // current decoded frame's luma through the same pass, so "the pair is wrong"
+    // and "the estimator found nothing" can be told apart with one field dump.
+    uint32_t m_resolveSelectMode = 0;
+    // Length-preference term of the residual score, per engine pixel of vector.
+    // Zero by default: the sweep (DLSS5_NVOF_SELECT_BIAS 0 / 0.001 / 0.003 / 0.006
+    // / 0.015) showed that on video texture even 0.001 is enough to make "nothing
+    // moved" win over a real six-pixel move inside a smoothly shaded patch, while
+    // the tie it was meant to break is decided deterministically anyway - the
+    // candidate list is fixed and the test is strict, so equal scores keep the
+    // first one and cannot alternate between frames.
+    float m_selectBias = 0.0f;
+    // Parabolic sub-pixel refinement of the winning candidate (DLSS5_NVOF_SELECT_SUB).
+    // The field is whole-pixel in both axes on this backend, so a real fractional
+    // pan is represented by whichever integer is nearest; three residual samples per
+    // axis through the winner recover the vertex when the measurement supports it.
+    bool m_selectSub = false;
+    // The decoded frame the resolve pass treats as "previous". A copy, not a
+    // second decode slot: the decoder writes one texture per frame and the
+    // selection needs the pair after the fact. Invalid on the first frame of a
+    // stream, after a cut, and whenever the source is still a copy destination.
+    bool m_prevDecodedValid = false;
     // Engine-input pixels -> DLSS input pixels for the flow resolve pass, from
     // PlanHardwareFlow. Both are 1 unless this is a Super Resolution session.
     float m_nvofMotionScaleX = 1.0f, m_nvofMotionScaleY = 1.0f;
@@ -1465,6 +1542,15 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_psoDepthDebug;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_psoDepthWrite;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_psoExpandGuides;
+    // Expands the compact guide grid's A channel into an R8 reactive mask,
+    // bilinear like the motion expansion so block edges do not alias.
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_psoExpandReactive;
+    // The dark-region edge-preserving filter on the upscaler's colour input
+    // (SourceDenoiseShader.h). Shares the pipeline-state template and the root
+    // signature with the two expansions above; only its program differs.
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_psoSourceDenoise;
+    // The temporal clamp applied to the upscaler's own output, before the sharpen.
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_psoPostStabilize;
     // Turns the NVOFA S10.5 flow grid into the same R16G16_FLOAT motion texture
     // PSExpandGuides writes, so everything downstream is unchanged.
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_psoNvofMotion;
@@ -1474,12 +1560,32 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_psoTemporalStability;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> m_decodedTexture;
+    // The frame before it, at the same size and format, filled by one CopyResource
+    // after the guides are drawn. Only the residual-scored resolve reads it, and
+    // only on the FFX arm, which has no input pair of its own to hand over.
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_prevDecodedTexture;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_upload[FrameCount];
     Microsoft::WRL::ComPtr<ID3D12Resource> m_sourceLuma;    // NV12 source only, R8
     Microsoft::WRL::ComPtr<ID3D12Resource> m_sourceChroma;  // NV12 source only, R8G8 half size
     Microsoft::WRL::ComPtr<ID3D12Resource> m_dlssColor;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_depth;      // R32_TYPELESS: D32 DSV + R32 SRV, same resource passed to NGX
     Microsoft::WRL::ComPtr<ID3D12Resource> m_motion;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_reactive;   // render-size R8, optional FSR 4 input
+    // The dark-region filter's output, and what FSR 4 reads in place of m_dlssColor
+    // when DLSS5_SOURCE_DENOISE is on. Zero strength means the pass is never drawn
+    // and this image is never read, which is the shipped path.
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_denoiseColor;
+    int m_sourceDenoise = 0;
+    float m_denoiseStrength = 0.0f;
+    float m_denoiseSigma = 0.0f;
+    // The temporal clamp behind the upscaler: the frame it writes this frame, the one
+    // it wrote last frame (its reprojection source), and the strength rung. A read of
+    // m_postValid false is the first frame after a reset, which runs as a copy.
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_stableOut;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_stablePrev;
+    int m_postClamp = 0;
+    float m_postStrength = 0.0f;
+    bool m_postValid = false;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_dlssOutput;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_guideGrid;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_guideUpload[FrameCount];
@@ -1509,6 +1615,29 @@ private:
     std::array<uint32_t, LabelRows> m_labelWidths{};
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> m_timestampHeap; // 2 timestamps per frame slot
     Microsoft::WRL::ComPtr<ID3D12Resource> m_timestampReadback;
+    // Frame-level GPU timing, off unless DLSS5_GPU_TIMING=1. The health line's
+    // `present=` is CPU wall time around the whole RenderFrame call, so it cannot
+    // say whether a slow frame was the GPU or the wait for it. These marks can:
+    // eight per slot, one EndQuery each, resolved together at the end of the
+    // frame's own list and harvested once that slot's fence is known complete.
+    // GpuMarkCount-1 segments per frame, named by GpuSegment().
+    static constexpr uint32_t GpuMarkCount = 8;
+    Microsoft::WRL::ComPtr<ID3D12QueryHeap> m_gpuMarkHeap;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_gpuMarkReadback;
+    const uint64_t* m_gpuMarkMapped = nullptr;
+    bool m_gpuMarkTiming = false;
+    bool m_gpuMarkPending[FrameCount]{};
+    double m_gpuSegSum[GpuMarkCount - 1]{};
+    double m_gpuFrameSum = 0.0;
+    uint32_t m_gpuSegFrames = 0;
+    uint32_t m_gpuSegReports = 0;
+    // Wall time this thread spends inside the frame-generation island per frame,
+    // measured around EvaluateIsolated. It is not on the Graphics queue at all, so
+    // no mark can see it, and it is the largest single block of the frame's
+    // RenderFrame call whenever interpolation is on.
+    double m_fgIslandMsSum = 0.0;
+    uint32_t m_fgIslandFrames = 0;
+    double m_gpuLastFrameMs = 0.0;
 
     uint8_t* m_uploadMapped[FrameCount]{};
     uint8_t* m_guideMapped[FrameCount]{};
@@ -1582,6 +1711,7 @@ private:
     uint64_t m_peakLocalVideoMemoryMiB = 0;
     bool m_colorInRT = true;
     bool m_guidesInRT = true;
+    bool m_reactiveInRT = true;
     bool m_depthInWrite = true;
     bool m_outputInUAV = true;
     bool m_dlssEnabled = true;
@@ -1752,6 +1882,23 @@ private:
     // the identity reprojection back - the A/B arm for a picture comparison,
     // and the way back if a measured field ever proves worse than none.
     bool m_fsr4RealGuides = true;
+    // Optional reactive mask arm. Off by default so a normal run is byte for
+    // byte the shipped picture; DLSS5_FSR4_REACTIVE=1 expands the guide grid's
+    // reprojection-SAD A channel into an R8 mask and binds it to FSR's
+    // reactive input. Both arms keep motion and depth identical.
+    bool m_fsr4Reactive = false;
+    // Remap of the raw reprojection SAD before FSR consumes it:
+    // saturate((raw - threshold) / scale) * max. Inverse confidence measured
+    // ~0.945 on rp01 and was far too broad, so SAD is the reactive signal now.
+    float m_reactiveThreshold = 0.02f;
+    float m_reactiveScale = 0.10f;
+    float m_reactiveMax = 0.80f;
+    // Running mean / high-value count of the final mask, logged every 12
+    // reactive frames so an A/B can prove the mask was non-trivial.
+    uint64_t m_reactiveStatsFrames = 0;
+    uint64_t m_reactiveStatsCells = 0;
+    double m_reactiveStatsSum = 0.0;
+    uint64_t m_reactiveStatsHigh = 0;
     // FSR1 EASU, the middle tier (see PresentUpscaleEngineName). True when its
     // PSO compiled; it then serves every frame FSR 4 does not.
     bool m_easuActive = false;

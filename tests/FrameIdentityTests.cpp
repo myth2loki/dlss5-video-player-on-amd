@@ -10,6 +10,7 @@
 #include <iostream>
 #include <cstdint>
 #include <cstdlib>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -96,13 +97,19 @@ void guide_controls_neutralize_disabled_guides_test()
     CHECK(Channel(full, 0).anyNonZero || Channel(full, 1).anyNonZero);
     const auto fullDepth = Channel(full, 2);
     CHECK(fullDepth.maximum - fullDepth.minimum > 0.01f);
-    // A is unused padding kept only so the grid stays a filterable RGBA32F.
-    CHECK(!Channel(full, 3).anyNonZero);
+    // A carries the reprojection SAD behind the optional FSR 4 reactive mask, so a
+    // measured pair fills it - and it follows the search, not the motion/depth controls,
+    // which is why the disabled-guide arms below keep it.
+    const auto fullReactive = Channel(full, 3);
+    CHECK(fullReactive.anyNonZero);
 
     GuideFrame noMotion;
     run(GuideControls{false, true}, noMotion);
     CHECK(!Channel(noMotion, 0).anyNonZero);
     CHECK(!Channel(noMotion, 1).anyNonZero);
+    const auto noMotionReactive = Channel(noMotion, 3);
+    CHECK_EQ(fullReactive.minimum, noMotionReactive.minimum);
+    CHECK_EQ(fullReactive.maximum, noMotionReactive.maximum);
     CHECK_EQ(full.gridW, noMotion.gridW);
     CHECK_EQ(full.gridH, noMotion.gridH);
 
@@ -591,8 +598,10 @@ void scene_cut_ladder_moves_one_threshold_per_rung_test()
     // Default is the shipped criterion, unchanged.
     CHECK(scene_cut::ThresholdsFor(Sensitivity::Default) == scene_cut::Thresholds{});
     CHECK(!scene_cut::ThresholdsFor(Sensitivity::Off).has_value());
-    // A cut between two shots that share a histogram (cuts-similar, 0.185 / 0.983):
-    // only More sensitive sees it.
+    // A cut between two shots that share a histogram (cuts-similar, 0.185 / 0.983): the
+    // residual family alone cannot see it, which is what More sensitive - a lower strong
+    // arm - is for. On the shipped path the similar-shot arm sees it at Default, which
+    // `scene_cut_cell_evidence_settles_the_two_known_failures_test` asserts.
     CHECK_EQ(Strength::None, classify(Sensitivity::Default, 0.185, 0.983));
     CHECK_EQ(Strength::Residual, classify(Sensitivity::More, 0.185, 0.983));
     // ...while the fastest aligned pan in the corpus stays a pan on every rung.
@@ -608,6 +617,62 @@ void scene_cut_ladder_moves_one_threshold_per_rung_test()
     for (const auto rung : {Sensitivity::Default, Sensitivity::More, Sensitivity::Less, Sensitivity::Off})
         CHECK(scene_cut::ParseSensitivity(scene_cut::SensitivityName(rung)) == rung);
     CHECK(!scene_cut::ParseSensitivity("Default").has_value());
+}
+
+// The two pieces of evidence the residual and the histogram cannot express, on the exact
+// numbers cutlab.py measured for the three documented scene-cut failures.
+void scene_cut_cell_evidence_settles_the_two_known_failures_test()
+{
+    using scene_cut::CellEvidence;
+    using scene_cut::Strength;
+
+    // cuts-similar 30/60/90: two shots that share a luma histogram. The residual is under
+    // the strong arm and the overlap vetoes the weak one, so the shipped criterion is
+    // silent - but the frames are decorrelated globally AND locally, which is the arm.
+    for (const auto [residual, overlap, failed, structure] :
+         {std::tuple{0.1853, 0.983, 0.80, -0.31}, std::tuple{0.2088, 0.881, 0.81, -0.49},
+          std::tuple{0.2132, 0.983, 0.77, -0.46}}) {
+        CHECK_EQ(Strength::None, scene_cut::Classify(residual, overlap));  // the old reading
+        CHECK_EQ(Strength::Histogram,
+                 scene_cut::Classify(residual, overlap, CellEvidence{failed, structure}));
+    }
+    // ...and the worst eligible frame in the corpus that is NOT a cut, inside cuts-motion:
+    // the same histogram, most cells failed too (motion blur), but the grids still
+    // correlate at +0.686 - it is the same shot in fast motion.
+    CHECK_EQ(Strength::None, scene_cut::Classify(0.1650, 0.930, CellEvidence{0.598, 0.686}));
+    // Both halves are required. A scale change drives structure down without failing the
+    // local match; a large occluder fails cells without decorrelating the frame.
+    CHECK_EQ(Strength::None, scene_cut::Classify(0.1853, 0.983, CellEvidence{0.10, -0.80}));
+    CHECK_EQ(Strength::None, scene_cut::Classify(0.1853, 0.983, CellEvidence{0.90, 0.40}));
+    // Under the weak floor nothing is decided, whatever the cells say: the floor is what
+    // keeps a slow fade interpolating.
+    CHECK_EQ(Strength::None, scene_cut::Classify(0.05, 0.983, CellEvidence{0.90, -0.90}));
+
+    // flash-exposure 30/34/60: the distribution moved and the residual is past the weak
+    // floor, which is exactly the weak arm's shape - but the pictures still correlate at
+    // +0.95, which is what an exposure change does and a cut does not.
+    for (const auto [residual, overlap, failed, structure] :
+         {std::tuple{0.2501, 0.435, 0.614, 0.950}, std::tuple{0.2537, 0.432, 0.730, 0.956},
+          std::tuple{0.1881, 0.509, 0.536, 0.962}}) {
+        CHECK_EQ(Strength::Histogram, scene_cut::Classify(residual, overlap));  // the old reading
+        CHECK_EQ(Strength::None,
+                 scene_cut::Classify(residual, overlap, CellEvidence{failed, structure}));
+    }
+    // The same evidence with the correlation gone is a cut, so the veto is the correlation
+    // and not the residual shape: every real cut in the corpus reads -0.16..+0.23 here.
+    CHECK_EQ(Strength::Histogram, scene_cut::Classify(0.2501, 0.435, CellEvidence{0.614, 0.23}));
+
+    // The strong arm is untouched by both arms: a decisive cut fires whatever the cells
+    // say, because no amount of decorrelation evidence disqualifies it.
+    CHECK_EQ(Strength::Residual, scene_cut::Classify(0.3739, 0.128, CellEvidence{0.31, 0.144}));
+
+    // The refractory is one frame of clearance after an accepted reset, and the weak arm
+    // keeps its duration window.
+    CHECK(!scene_cut::WithheldByRefractory(Strength::None, 1, 9));
+    CHECK(scene_cut::WithheldByRefractory(Strength::Residual, 1, 9));
+    CHECK(!scene_cut::WithheldByRefractory(Strength::Residual, 2, 9));
+    CHECK(scene_cut::WithheldByRefractory(Strength::Histogram, 8, 9));
+    CHECK(!scene_cut::WithheldByRefractory(Strength::Histogram, 9, 9));
 }
 
 // Off takes no cut from the picture: the evidence is still measured and reported,
@@ -761,14 +826,19 @@ void scene_cut_accounting_survives_reset_and_counts_each_arm_test()
     CHECK(GenerateAtCutFps(guides, TexturedFrame(51, 17, kFlashLift), 17, out));
     CHECK_EQ((SceneCutAccounting{.acceptedWeak = 2, .suppressed = 1}), guides.SceneCuts());
 
-    // Frame 18 cuts to black one frame after an accepted cut. The strong arm ignores the
-    // window and is counted apart from the weak one.
+    // Frame 18 cuts to black one frame after an accepted cut. The strong arm sees it, and
+    // the one-frame refractory withholds it: after a reset the history is a single frame
+    // of the shot the cut just opened, so a second wipe one frame later buys one frame of
+    // convergence and nothing else. This is the same risk the weak-arm debounce already
+    // takes for nine frames - a genuine cut too soon after an accepted one is withheld -
+    // bounded here at one, and a shot one frame long does not exist.
     CHECK(GenerateAtCutFps(guides, TexturedFrame(54, 18, -1.0), 18, out));
     CHECK_EQ(SceneCutStrength::Residual, out.sceneCut);
-    CHECK(!out.sceneCutSuppressed);
-    const SceneCutAccounting tally{.acceptedStrong = 1, .acceptedWeak = 2, .suppressed = 1};
+    CHECK(out.sceneCutSuppressed);
+    CHECK(out.hasHistory);
+    const SceneCutAccounting tally{.acceptedWeak = 2, .suppressed = 2};
     CHECK_EQ(tally, guides.SceneCuts());
-    CHECK_EQ(uint32_t{3}, guides.SceneCuts().Accepted());
+    CHECK_EQ(uint32_t{2}, guides.SceneCuts().Accepted());
 
     // A seek discards the image history but not the record of what was decided, and the
     // generator keeps counting into the same tally afterwards.
@@ -779,8 +849,7 @@ void scene_cut_accounting_survives_reset_and_counts_each_arm_test()
     CHECK(GenerateAtCutFps(guides, TexturedFrame(3, 1), 20, out));
     CHECK(GenerateAtCutFps(guides, TexturedFrame(6, 2, kFlashLift), 21, out));
     CHECK(!out.sceneCutSuppressed);
-    CHECK_EQ((SceneCutAccounting{.acceptedStrong = 1, .acceptedWeak = 3, .suppressed = 1}),
-             guides.SceneCuts());
+    CHECK_EQ((SceneCutAccounting{.acceptedWeak = 3, .suppressed = 2}), guides.SceneCuts());
 }
 
 
@@ -1118,6 +1187,7 @@ uint64_t GuideDigest(const GuideFrame& guide)
     mix(&guide.globalMotionX, sizeof(float)); mix(&guide.globalMotionY, sizeof(float));
     mix(&guide.globalMatchCost, sizeof(float)); mix(&guide.sceneCutResidual, sizeof(float));
     mix(&guide.sceneCutHistogramOverlap, sizeof(float));
+    mix(&guide.sceneCutFailedFraction, sizeof(float)); mix(&guide.sceneCutStructure, sizeof(float));
     return hash;
 }
 
@@ -1443,6 +1513,7 @@ int main()
     a_strong_scene_cut_fires_inside_the_minimum_interval_test();
     a_declared_reset_rearms_the_scene_cut_interval_test();
     scene_cut_ladder_moves_one_threshold_per_rung_test();
+    scene_cut_cell_evidence_settles_the_two_known_failures_test();
     scene_cuts_off_keeps_the_history_through_a_cut_test();
     decoded_pair_duplicates_are_near_exact_repeats_test();
     scene_cut_accounting_survives_reset_and_counts_each_arm_test();
