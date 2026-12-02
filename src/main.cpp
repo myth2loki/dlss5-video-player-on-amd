@@ -10610,7 +10610,7 @@ private:
         ConfigureRendererSource();
         // Initialize's 9th parameter is preserveSource, the 10th is captureOutput.
         // captureOutput=true reserves the 4-slot asynchronous readback ring the
-        // DLNA cast path drains (doc 14.2, scheme C, fix 11-21). It stays dormant
+        // DLNA cast path drains (docs/CAST-DLNA-zh.md §5). It stays dormant
         // until a cast is active because EnqueueEvaluatedFrameCapture self-parks
         // at 4 pending; the cost is only the ~40 MiB of resident readback slots.
         if(!m_renderer->Initialize(m_renderWnd,m_decoder.Width(),m_decoder.Height(),ow,oh,guideW,guideH,m_activeQuality,true,true)||!RendererTookSourceLayout()){std::wstring e=T(L"error.renderer"),cap=T(L"app.title");MessageBoxW(m_hwnd,e.c_str(),cap.c_str(),MB_ICONERROR);m_renderer.reset();m_decoder.Close();ShowWindow(m_viewport,SW_HIDE);return false;}
@@ -10624,7 +10624,7 @@ private:
 
     void Unload() {
         // A source change invalidates the cast's audio branch and frame source;
-        // stop casting but keep the chosen device (doc 14.6). Restore local
+        // stop casting but keep the chosen device (§9). Restore local
         // audio here too: OnSourceChanged stops the session without going
         // through CancelCast/the menu stop path.
         m_cast.OnSourceChanged();
@@ -11060,7 +11060,7 @@ private:
         ++m_renderMsFrames;
         if(ok){
             RememberPlaybackFrame(f);
-            // DLNA cast (doc 14.2, scheme C, fix 11-21): the 4-slot capture ring
+            // DLNA cast (docs/CAST-DLNA-zh.md §5): the 4-slot capture ring
             // is enqueued every frame but self-parks when full. While casting we
             // drain the oldest captured frame and hand it to the encoder. Capture
             // source differs by role: cast takes PresentOutput (what the viewer

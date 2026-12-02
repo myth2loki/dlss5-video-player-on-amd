@@ -150,8 +150,8 @@ bool Encoder::SpawnFfmpeg(const Settings& settings, bool useAmf)
     args << L"-f rawvideo -pixel_format bgra -video_size " << settings.width << L"x" << settings.height
          << L" -framerate " << settings.fps << L" -i pipe:0 ";
     if (!settings.audioSource.empty()) {
-        // Independent decode branch (doc 14.4): seek to the player position and
-        // re-encode to AAC. This bypasses the player's passthrough path entirely.
+        // Independent decode branch (docs/CAST-DLNA-zh.md §6): seek to the
+        // player position and re-encode to AAC, bypassing the passthrough path.
         if (settings.audioSeekSeconds > 0.0)
             args << L"-ss " << std::fixed << std::setprecision(6) << settings.audioSeekSeconds << L" ";
         args << L"-i " << Q(utf8_text::ToWide(settings.audioSource)) << L" -map 1:a:0? ";
@@ -239,7 +239,7 @@ StartResult Encoder::Start(Settings settings)
     }
     if (!SpawnFfmpeg(m_settings, useAmf)) {
         // Fallback: if AMF was requested but the child failed to start, retry
-        // once with libx264 before giving up (doc 14.3).
+        // once with libx264 before giving up (§6 of the same document).
         if (useAmf && SpawnFfmpeg(m_settings, false)) useAmf = false;
         else { result.error = "ffmpeg failed to start"; return result; }
     }

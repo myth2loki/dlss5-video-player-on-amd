@@ -141,7 +141,7 @@ bool Discovery::FetchDescription(const std::string& location, cast_device::Devic
 
     // A real DMR declares AVTransport:1 in one of its <service> blocks. The
     // Sony DIAL sibling (:7084) does not; label it honestly rather than as a
-    // broken DMR (doc 14.9).
+    // broken DMR (docs/CAST-DLNA-zh.md §8).
     const std::size_t avt = xml.find("AVTransport:1");
     out.hasAVTransport = avt != std::string::npos;
     std::string control;

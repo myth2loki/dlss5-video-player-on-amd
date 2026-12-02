@@ -1,7 +1,7 @@
 #pragma once
 
-// Tiny static HLS file server for the DLNA cast session, run inside a child
-// process (doc 14.1: network-input parsing is isolated out of the player).
+// Tiny static HLS file server for the DLNA cast session, run on its own thread
+// by the cast session (docs/CAST-DLNA-zh.md §7).
 // It serves ONE fixed directory and nothing else.
 //
 // Security model (why no path-traversal surface exists at all):

@@ -50,10 +50,11 @@ public:
     // cannot be read or parsed.
     bool FetchDescription(const std::string& location, cast_device::Device& out);
 
-    // Probe endpoint reachability with GetTransportInfo. Per 14.9 a 501 fault
-    // is reachable; only no HTTP response is offline. `out` receives the raw
-    // fields for policy to judge via IsReachable/ProbeDetail. Never calls a
-    // state-changing action, so it cannot hijack what is playing on the TV.
+    // Probe endpoint reachability with GetTransportInfo. Per the liveness rule
+    // (docs/CAST-DLNA-zh.md §8), a 501 fault is reachable; only no HTTP
+    // response is offline. `out` receives the raw fields for policy to judge
+    // via IsReachable/ProbeDetail. Never calls a state-changing action, so it
+    // cannot hijack what is playing on the TV.
     cast_device::ProbeResult Probe(const cast_device::Device& device,
                                    std::chrono::milliseconds timeout = std::chrono::milliseconds{3000});
 

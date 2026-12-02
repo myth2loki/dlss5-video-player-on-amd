@@ -4,15 +4,17 @@
 // pipe into an HLS live stream in a fixed directory, plus the audio-decode
 // child that turns the current audio track into s16le for muxing.
 //
-// Design (doc 14.3 / 14.4):
+// Design (docs/CAST-DLNA-zh.md §6):
 //   - h264_amf first (RX 9070 XT native, R3-verified), libx264 ultrafast +
 //     zerolatency fallback. This is a cast-specific realtime path; it does NOT
 //     touch EncoderKind (a wire value for offline exports).
 //   - The child is spawned suspended into a kill-on-close job with an explicit
 //     inherited-handle list (engine_child::Spawn), so a player crash cannot
 //     leave ffmpeg holding the GPU or a pipe.
-//   - Wall-clock timebase: frames are fed as captured; ffmpeg timestamps them
-//     with -use_wallclock_as_timestamps so the HLS playhead follows real time.
+//   - Media time comes from the input frame rate: rawvideo has no wall clock,
+//     one frame in is one frame out, so `-framerate` must be the source rate.
+//     A fixed 30 against a 23.976 fps source advances the HLS timeline at 0.8x
+//     and the TV drains its 24 s window. See docs/CAST-DLNA-zh.md §6.
 //
 // Threading: CastEncoder owns its child and a feeding thread. Start/Stop/
 // PushFrame are called from the cast session; PushFrame is non-blocking (drops

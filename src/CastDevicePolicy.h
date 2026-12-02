@@ -2,8 +2,8 @@
 
 // DLNA control-plane device identity and liveness policy.
 //
-// This header is the C++ translation of the rules grilled and verified in the
-// POC (doc sections 14.8 / 14.9). It is deliberately dependency-free and
+// This header is the C++ translation of the rules worked out for the cast
+// session (docs/CAST-DLNA-zh.md §8). It is deliberately dependency-free and
 // side-effect-free so its rules can be unit-tested without a network, a TV, or
 // a Win32 socket: every decision here is a pure function of its inputs.
 //
@@ -63,10 +63,11 @@ inline bool IsDmr(const Device& device)
     return device.hasAVTransport;
 }
 
-// The correction at the heart of 14.9: any SOAP answer (a 200 state or a 500/501
-// fault) proves reachability. Only a timeout / refused connection / missing HTTP
-// response means offline. This takes the *raw* transport result and the parsed
-// state so the liveness decision can be asserted in tests with either shape.
+// The correction at the heart of the liveness rule (§8): any SOAP answer (a
+// 200 state or a 500/501 fault) proves reachability. Only a timeout / refused
+// connection / missing HTTP response means offline. This takes the *raw*
+// transport result and the parsed state so the liveness decision can be
+// asserted in tests with either shape.
 struct ProbeResult {
     bool httpAnswerReceived{false}; // did a SOAP endpoint answer at all?
     int httpStatus{0};

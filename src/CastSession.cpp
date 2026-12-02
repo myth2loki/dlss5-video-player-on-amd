@@ -54,7 +54,7 @@ struct Session::Impl {
     // ffmpeg's rawvideo input only produces frames it is fed; without a hold
     // feed the HLS playlist freezes while the TV still reports PLAYING. A tiny
     // thread re-feeds the cached last frame at the encoder frame rate so the
-    // live playlist keeps advancing until playback resumes (doc 14.4/14.6).
+    // live playlist keeps advancing until playback resumes (docs/CAST-DLNA-zh.md §9).
     std::thread holdThread;
     std::atomic<bool> holdStop{false};
 
@@ -193,7 +193,7 @@ std::vector<Session::MenuEntry> Session::DeviceMenu() const
         entry.online = m_impl->discovery.Registry().IsOnline(device);
         entry.dmr = cast_device::IsDmr(device);
         entry.reachable = device.reachable;
-        // A code, not a sentence (14.9): DIAL-only is not a DMR; a 501 means
+        // A code, not a sentence (§8): DIAL-only is not a DMR; a 501 means
         // alive-but-idle, which is not the same thing as offline.
         if (!entry.dmr) entry.label = DeviceLabel::DialOnly;
         else if (!entry.reachable) entry.label = DeviceLabel::Offline;
@@ -227,7 +227,7 @@ bool Session::Start(const std::string& deviceUdn, const std::string& mediaPath,
     if (!device) return fail("device not found: " + deviceUdn);
     if (!cast_device::IsDmr(*device)) return fail("device is DIAL, not a DMR");
 
-    // Probe just before casting (double insurance, 14.8), but a probe cannot
+    // Probe just before casting (double insurance, §8), but a probe cannot
     // decide castability — SetURI below is the real test.
     const auto probe = m_impl->discovery.Probe(*device);
     if (!cast_device::IsReachable(probe)) return fail("device unreachable: " + cast_device::ProbeDetail(probe));
@@ -250,8 +250,8 @@ bool Session::Start(const std::string& deviceUdn, const std::string& mediaPath,
     std::filesystem::create_directories(m_impl->hlsDir, ec);
     if (ec) return fail("cannot create HLS dir: " + ec.message());
 
-    // HTTP server (14.1: child process in the product; the served directory is
-    // a strict allowlist so there is no path-traversal surface either way).
+    // HTTP server on its own thread (§7). The served directory is a strict
+    // allowlist, so isolation buys nothing the allowlist does not already give.
     m_impl->httpStop.store(false, std::memory_order_release);
     cast_http_server::Settings httpSettings;
     httpSettings.directory = m_impl->hlsDir;
@@ -278,7 +278,7 @@ bool Session::Start(const std::string& deviceUdn, const std::string& mediaPath,
         return fail("encoder: " + enc.error);
     }
 
-    // Push the URL to the DMR and play (14.9: this is the real castability test).
+    // Push the URL to the DMR and play (§8: this is the real castability test).
     // Do NOT block here waiting for the first segment: Start() runs on the UI
     // thread and stalls the render loop that FEEDS the encoder, so the segment
     // would never appear (self-deadlock, verified 2026-11-21). Instead the HTTP
@@ -315,12 +315,12 @@ bool Session::Start(const std::string& deviceUdn, const std::string& mediaPath,
 void Session::SubmitFrame(const uint8_t* bgra, uint32_t width, uint32_t height, uint64_t renderId)
 {
     if (!m_impl->encoder.Running()) return;
-    if (renderId != 0 && renderId < m_impl->startRenderId) return; // drain stale backlog (14.2)
+    if (renderId != 0 && renderId < m_impl->startRenderId) return; // drain stale backlog (§5)
     m_impl->drained = true;
     if (!bgra || width == 0 || height == 0) return;
     const std::size_t bytes = static_cast<std::size_t>(width) * height * 4;
 
-    // Keep the last frame for the paused hold path (14.6). The hold thread
+    // Keep the last frame for the paused hold path (§9). The hold thread
     // reads this under the same lock, so publish a complete frame only.
     {
         std::lock_guard<std::mutex> lock(m_impl->frameMutex);
@@ -346,7 +346,7 @@ void Session::SetPaused(bool paused)
         // The render loop stops while paused. Feed the cached frame once now
         // for an immediate hold, then keep re-feeding it at the encoder fps so
         // ffmpeg (rawvideo, frame-driven) never starves and HLS stays live
-        // (14.4/14.6). StartHold is idempotent across repeated pause ticks.
+        // (§9). StartHold is idempotent across repeated pause ticks.
         cast_encoder::Frame hold = m_impl->CachedFrame();
         if (!hold.bgra.empty()) m_impl->encoder.PushFrame(std::move(hold));
         m_impl->StartHold();
@@ -358,7 +358,7 @@ void Session::SetPaused(bool paused)
 void Session::OnSourceChanged()
 {
     // Source change invalidates the audio decode and frame source; stop casting
-    // but keep the device choice (14.6).
+    // but keep the device choice (§9).
     const std::string keep = m_impl->chosenUdn;
     Stop();
     m_impl->chosenUdn = keep;

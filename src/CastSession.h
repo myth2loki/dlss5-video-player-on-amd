@@ -2,8 +2,9 @@
 
 // DLNA cast session: the state machine that owns the whole casting pipeline.
 // It is the single object the player UI talks to — the toolbar button, device
-// menu, status line and WM_CLOSE all call into here. All six grilled decisions
-// (doc 14.1–14.6) and the multi-device / liveness fixes (14.8/14.9) land here.
+// menu, status line and WM_CLOSE all call into here. Every rule it enforces -
+// the capture feed, the encoder, the HTTP serve, device identity and liveness -
+// is written up in docs/CAST-DLNA-zh.md §5-§9.
 //
 // Ownership / threads:
 //   - CastSession lives on the player thread. Its methods are cheap state
@@ -13,16 +14,18 @@
 //   - A background thread runs the HLS HTTP server; a DeferredCapture-style
 //     feed carries frames to the encoder child.
 //
-// Lifecycle (14.6):
-//   - Pause: the render loop stops, so CastSession caches the last frame and
-//     keeps re-feeding it (wall-clock timestamps keep advancing; HLS never
-//     breaks). The player's own PlayPause state is untouched (14.4).
-//   - End of stream: keep the last frame + silence, never auto-disconnect.
-//   - Failure: restart the children and re-push once from the latest frame; a
-//     second failure reports and stops. No infinite retry.
+// Lifecycle (docs/CAST-DLNA-zh.md §9):
+//   - Pause: the render loop stops, so CastSession caches the last frame and a
+//     hold thread re-feeds it at the encoder frame rate; HLS never breaks. The
+//     player's own PlayPause state is untouched (§9).
+//   - End of stream: no keep-alive and no auto-disconnect - the feed simply
+//     stops with the render loop, and the TV stalls on the last segment. Stop
+//     casting explicitly.
+//   - Failure: Start() rolls back (encoder, HTTP, threads) and reports the
+//     reason. There is NO automatic reconnect; the user starts the cast again.
 //   - Source change: Stop() drops the session but remembers the chosen UDN.
 //   - Close window: Stop() is idempotent and joins every owned thread/child.
-//   - Toggle: selecting the active device again stops casting.
+//   - Stop: the menu's Stop row, or the toolbar button again, both call Stop().
 
 #include "CastControl.h"
 #include "CastDevicePolicy.h"
