@@ -945,18 +945,18 @@ public:
     bool PresentationStale() const { return m_presentStale; }
 
     // Playback frame generation submits the generated midpoint and the source
-    // frame as a pair, and the pair has to be spaced by half a source interval
+    // frame as a pair, and the halves have to be half a source interval apart
     // or the screen still updates at source rate. Waiting that interval inside
     // RecordAndPresentFrame stopped the message pump for 20.8 ms at 24 fps,
     // which is why a hover repaint - a tooltip fading in, a button lighting -
     // cost a dropped frame once the neural pass had taken the rest of the
-    // budget. The renderer therefore queues the generated present, records when
-    // the source present is due, and leaves the wait to the message loop:
-    // DeferredPresentPending() says one is outstanding, DeferredPresentRemainMs()
-    // says how long is left, and FlushDeferredPresent() does the Present.
-    // While one is outstanding the backbuffer still holds the source frame, so
-    // the next RenderFrame flushes first rather than overwriting it.
-    bool DeferredPresentPending() const { return m_fgDeferredPending; }
+    // budget. The renderer therefore queues BOTH presents on one clock, and
+    // leaves the wait to the message loop: DeferredPresentPending() says one is
+    // outstanding, DeferredPresentRemainMs() says how long the earliest one has
+    // left, and FlushDeferredPresent() presents the earliest one. Pairs are
+    // flushed in order; while any is outstanding its backbuffer still holds a
+    // frame, so the next RenderFrame flushes first rather than overwriting it.
+    bool DeferredPresentPending() const { return m_fgPending[0].pending || m_fgPending[1].pending; }
     double DeferredPresentRemainMs() const;
     bool FlushDeferredPresent();
 
@@ -1214,10 +1214,14 @@ private:
     // upscale. Kept (compiled, never called, gated off at creation) as the
     // measured rollback path; see m_fgGenUpscaleAllowed.
     bool RecordFrameGenUpscale(ID3D12GraphicsCommandList* cmd);
-    // One present draw into the current backbuffer. `generated` selects the
-    // island's (or the matcher's) interpolated frame; otherwise the normal
-    // chain output is drawn, exactly as the non-generation present does.
-    bool RecordFrameGenPresentDraw(ID3D12GraphicsCommandList* cmd, uint32_t slot, bool generated);
+    // One present draw into `backbuffer`. A cadence pair reserves its two
+    // buffers up front (see m_fgPending), because both lists are recorded
+    // before either Present: asking swapchain for the index here would put
+    // both draws into the same buffer and the second would overwrite the
+    // first. `generated` selects the island's (or the matcher's) interpolated
+    // frame; otherwise the normal chain output is drawn.
+    bool RecordFrameGenPresentDraw(ID3D12GraphicsCommandList* cmd, uint32_t slot,
+                                   bool generated, uint32_t backbuffer);
     // Bounded wait for a shared-fence value, for the case where the island
     // failed before its own completion wait could vouch for the frame list.
     bool WaitFgFenceValue(uint64_t value);
@@ -1231,6 +1235,9 @@ private:
     // Logs the doubling cadence's backbuffer index for the first few presents,
     // so a swap-chain race is visible without a debugger.
     void TraceCadencePresent(bool generated);
+    // DLSS5_FG_CADENCE_TRACE=1: logs each half's scheduled vs actual Present
+    // time (no pixel readback), so an uneven pair is measurable in a field log.
+    void TraceCadenceSchedule(const char* half, std::chrono::steady_clock::time_point at);
     // Lazily builds the probe's allocator/list/fence/event and tile readbacks.
     bool EnsureFrameGenProbeResources();
     // Records one center-tile copy (texture -> readback), barriering `state`
@@ -1856,15 +1863,32 @@ private:
     // playback_frame_gen::DoublingEstablished about why a pill painted from
     // m_fgDoublingActive strobed.
     bool m_fgDoublingEstablished = false;
-    // The source half of a cadence pair whose Present the message loop owes:
-    // its command list is already on the queue, only PresentSwapchain is left.
-    // m_fgDeferredAt is when that Present becomes correct (half a source
-    // interval after the generated present), and m_fgDeferredDoubling is the
-    // m_fgDoublingActive the flush publishes once the source frame lands.
-    bool m_fgDeferredPending = false;
-    bool m_fgDeferredDoubling = false;
-    bool m_fgDeferredProbe = false;
-    std::chrono::steady_clock::time_point m_fgDeferredAt{};
+    // Both halves of a cadence pair wait for their own slot on one clock. Only
+    // the generated Present is queued by the tick: its draw is already on the
+    // queue, and the source draw is recorded when that Present rotates the
+    // swapchain (DXGI only promises the CURRENT backbuffer is writable). The
+    // wait lives in the message loop, so it pumps messages instead of
+    // blocking a tick.
+    struct FgPendingPresent {
+        bool pending = false;
+        bool generated = false;   // generated midpoint vs source frame
+        bool doubling = false;    // m_fgDoublingActive to publish on flush
+        bool probe = false;       // black-frame probe sample owed on flush
+        std::chrono::steady_clock::time_point at{};
+    };
+    FgPendingPresent m_fgPending[2];
+    // Hand-off from the tick to the generated half's flush: the frame slot
+    // whose source list is recorded there, and the source half's due time and
+    // flags on the same clock.
+    uint32_t m_fgCadenceSlot = 0;
+    bool m_fgCadenceProbeSource = false;
+    bool m_fgCadenceDoubling = false;
+    std::chrono::steady_clock::time_point m_fgCadenceSourceAt{};
+    // The generated half of the next pair on the shared clock: the previous
+    // pair's source slot plus one half-interval. Both halves are derived from
+    // it, so render-time jitter lands in the lead-in before a pair, never
+    // between its halves. Empty at the start of a session.
+    std::chrono::steady_clock::time_point m_fgCadenceNextGeneratedAt{};
     // The interval the current frame arrived with (RenderFrame's argument),
     // remembered so the generation record can pass it to FidelityFX.
     float m_fgFrameTimeMs = 0.0f;
@@ -1993,6 +2017,8 @@ private:
     // longer toggles anything - there is no generated-frame upscale to disable.
     bool m_fgGenUpscaleAllowed = false;
     bool m_fgDiagRead = false;
+    bool m_fgCadenceTrace = false;  // DLSS5_FG_CADENCE_TRACE: timing only, no readback
+    int64_t m_fgCadenceLastPresentUs = 0;  // actual Present time of the previous half
     uint32_t m_fgProbeFrames = 0;    // generated frames seen by the probe gate
     uint32_t m_fgPresentTrace = 0;   // doubling presents whose index was traced
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> m_probeAllocator;

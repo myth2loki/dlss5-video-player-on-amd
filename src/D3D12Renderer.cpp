@@ -2182,13 +2182,14 @@ bool D3D12Renderer::DumpOutputFrame(){
 }
 
 bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandList*cmd,bool flowFrame,bool temporalReset,float frameTimeMs,const FrameIdentity*identity){
-    // A cadence pair whose source Present the message loop has not made yet must
-    // be completed before this frame touches the backbuffer: DXGI hands back the
-    // same buffer until that Present happens, so writing here would replace the
-    // source frame with this one and lose the pair entirely. The message loop
-    // flushes on time in the ordinary case; this is the backstop for a caller
-    // that got here first.
-    if(m_fgDeferredPending&&!FlushDeferredPresent())return false;
+    // Any cadence Present the message loop has not made yet must be completed
+    // before this frame touches the backbuffer: DXGI hands back a buffer only
+    // after its Present, so writing here would replace an unshown half and lose
+    // the pair entirely. The message loop flushes on time in the ordinary case;
+    // this is the backstop for a caller that got here first. A pair can owe two
+    // Presents, so drain both before claiming the buffer.
+    while(m_fgPending[0].pending||m_fgPending[1].pending)
+        if(!FlushDeferredPresent())return false;
     // Frame marks (DLSS5_GPU_TIMING=1). One EndQuery per segment boundary on the
     // frame's own list; the whole set is resolved just before Close and harvested
     // once this slot's fence retires. Off by default, and then this lambda and
@@ -2593,90 +2594,85 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
         // cadence it would otherwise be indistinguishable from.
         if(m_playbackFrameGen&&showGenerated&&m_debugView==DebugView::Final){
             // Cadence: the generated midpoint first, the source frame second.
-            // Two lists and two Presents, because each Present takes its own
-            // backbuffer and the first list is still queued when the second is
-            // recorded - the second pair's allocator was reset at frame start,
-            // covered by the frame fence the previous frame signalled after
-            // both of its presents.
+            // Only the generated draw goes on the queue here. DXGI promises
+            // that GetCurrentBackBufferIndex is writable, but NOT that the
+            // next index is: recording the source into a predicted buffer
+            // before the generated Present rotates the chain got a device
+            // reset on the first pair. The source draw is recorded in the
+            // generated half's flush, after the rotation.
             const bool probeDue=FrameGenProbeDue();
-            if(!RecordFrameGenPresentDraw(cmd,slot,true)) return false;
-            if(!DeviceHR(cmd->Close(),"Close generated-frame present list")) return false;
-            {ID3D12CommandList*ls[]={cmd};m_queue->ExecuteCommandLists(1,ls);}
-            // Both hooks run between the generated list and its Present: the
-            // backbuffer still holds the generated frame and has not been
-            // presented, and the queue order makes the probe's copy see the
-            // list's writes without waiting on the frame's own fence.
-            TraceCadencePresent(true);
-            if(probeDue)ProbeGeneratedPresent();
-            // Hold the generated midpoint for half a source interval. Both
-            // presents used to be submitted in the same CPU tick (measured
-            // 0.3 ms apart) with Present(0), so the source replaced the
-            // generated backbuffer before the next vsync and the screen still
-            // updated at source rate. Half an interval also spaces the pair
-            // evenly: the midpoint belongs between two source frames, not
-            // flashed immediately before the current one. Only do this when
-            // the display can fit two refreshes inside one source interval -
-            // 24/30 fps on 60 Hz is fine, 60 fps on 60 Hz keeps the old
-            // single-scanout cadence.
             const double sourceHz = m_fgFrameTimeMs > 0.0f
                                         ? 1000.0 / double(m_fgFrameTimeMs) : 0.0;
             const double refreshHz = FgDisplayRefreshHz();
+            // Only split the pair when the display can fit two refreshes
+            // inside one source interval - 24/30 fps on 60 Hz is fine, 60 fps
+            // on 60 Hz keeps the old single-scanout cadence.
             const bool holdGenerated = sourceHz > 0.0 &&
                 refreshHz >= 2.0 * sourceHz * 0.95;
-            const auto generatedAt = std::chrono::steady_clock::now();
-            if(holdGenerated && !m_fgVsyncPaceReported){
+            const int64_t halfUs=int64_t(1000.0*std::min(0.5*double(m_fgFrameTimeMs),40.0));
+            if(holdGenerated&&!m_fgVsyncPaceReported){
                 m_fgVsyncPaceReported=true;
-                LOG("Playback frame generation: generated frame held for "
-                    <<0.5*m_fgFrameTimeMs<<" ms ("
+                LOG("Playback frame generation: both halves share one cadence "
+                    "clock, "<<0.5*m_fgFrameTimeMs<<" ms apart ("
                     <<sourceHz<<" fps source, "<<refreshHz<<" Hz display).");
             }
-            if(!PresentSwapchain("Present generated frame",holdGenerated?1u:0u)) return false;
-            // The hold belongs to the caller. Present(syncInterval=1) queues the
-            // generated flip for the next refresh; the source frame's Present
-            // must not happen until half a source interval has passed, or the
-            // source replaces the generated backbuffer before it is ever
-            // scanned out. Sleeping here did exactly that wait, but it also
-            // stopped the message pump for 20.8 ms at 24 fps - long enough that
-            // a hover repaint (a tooltip fading in, a button lighting up) no
-            // longer fit the frame budget once the neural pass had taken its
-            // share, which is the "hovering a button drops frames" report.
-            // Recording the due time instead lets the message loop pump while
-            // it waits; PlayerApp::WaitForNextTick does so and then flushes.
-            // No WaitForVBlank either: the wait is half an interval and the
-            // branch only runs when the display fits two refreshes in one, so
-            // the generated frame's refresh is well inside it.
-            const auto deferAt=generatedAt+std::chrono::microseconds(
-                int64_t(1000.0*std::min(0.5*double(m_fgFrameTimeMs),40.0)));
-            if(holdGenerated){
-                m_fgDeferredPending=true;
-                m_fgDeferredDoubling=m_playbackFrameGen&&showGenerated;
-                m_fgDeferredAt=deferAt;
+            // ONE clock for both halves: this midpoint belongs at the previous
+            // pair's source slot plus one half-interval. Taking "now" instead
+            // put the render-time jitter between the halves and measured
+            // 21.45/19.91 ms for a 20.85 ms half on a 23.976 fps source. If the
+            // render overran the slot, start at now - two Presents must never
+            // pile into one tick, and the overrun belongs in the lead-in.
+            const auto now=std::chrono::steady_clock::now();
+            const bool clocked=holdGenerated&&
+                m_fgCadenceNextGeneratedAt.time_since_epoch().count()>0&&
+                m_fgCadenceNextGeneratedAt>now;
+            const auto generatedAt=clocked?m_fgCadenceNextGeneratedAt:now;
+            const auto sourceAt=generatedAt+std::chrono::microseconds(halfUs);
+            if(holdGenerated)
+                m_fgCadenceNextGeneratedAt=sourceAt+std::chrono::microseconds(halfUs);
+            else
+                m_fgCadenceNextGeneratedAt={};
+
+            if(!RecordFrameGenPresentDraw(cmd,slot,true,
+                                          m_swapchain->GetCurrentBackBufferIndex())) return false;
+            if(!DeviceHR(cmd->Close(),"Close generated-frame present list")) return false;
+            {ID3D12CommandList*ls[]={cmd};m_queue->ExecuteCommandLists(1,ls);}
+            if(!holdGenerated){
+                // No room for two refreshes: keep the old back-to-back pair.
+                TraceCadencePresent(true);
+                if(probeDue)ProbeGeneratedPresent();
+                if(!PresentSwapchain("Present generated frame",0u)) return false;
+                auto* immediate=m_presentCmds[slot].Get();
+                if(!DeviceHR(immediate->Reset(m_presentAllocators[slot].Get(),nullptr),"Reset source present list")) return false;
+                ID3D12DescriptorHeap*ih[]={m_srvHeap.Get()};immediate->SetDescriptorHeaps(1,ih);
+                if(!RecordFrameGenPresentDraw(immediate,slot,false,
+                                              m_swapchain->GetCurrentBackBufferIndex())) return false;
+                if(!DeviceHR(immediate->Close(),"Close source present list")) return false;
+                {ID3D12CommandList*ls[]={immediate};m_queue->ExecuteCommandLists(1,ls);}
+                TraceCadencePresent(false);
+                if(probeDue)ProbeSourcePresent();
+                const bool presented=PresentSwapchain("Present source frame");
+                m_fgDoublingActive=m_playbackFrameGen&&showGenerated&&presented;
+                // Once a pair has reached the screen, interpolation is
+                // established until something revokes it. The per-frame flag
+                // above falls false again on the next frame's first line;
+                // this one must not, or the pill strobed at every reset frame.
+                if(m_fgDoublingActive)m_fgDoublingEstablished=true;
+                return presented;
             }
-            auto* present=m_presentCmds[slot].Get();
-            if(!DeviceHR(present->Reset(m_presentAllocators[slot].Get(),nullptr),"Reset source present list")) return false;
-            ID3D12DescriptorHeap*ph[]={m_srvHeap.Get()};present->SetDescriptorHeaps(1,ph);
-            if(!RecordFrameGenPresentDraw(present,slot,false)) return false;
-            if(!DeviceHR(present->Close(),"Close source present list")) return false;
-            {ID3D12CommandList*ls[]={present};m_queue->ExecuteCommandLists(1,ls);}
-            // The probe and the cadence trace belong to the moment the present
-            // happens, not to when its list was queued: a deferred source
-            // present that was traced here would report 0.3 ms after the
-            // generated one and measure the old bug, not the fix. Both move to
-            // FlushDeferredPresent with the Present itself.
-            if(holdGenerated){
-                m_fgDeferredProbe=probeDue;
-                return true;
-            }
-            TraceCadencePresent(false);
-            if(probeDue)ProbeSourcePresent();
-            const bool presented=PresentSwapchain("Present source frame");
-            m_fgDoublingActive=m_playbackFrameGen&&showGenerated&&presented;
-            // Once a pair has reached the screen, interpolation is established
-            // until something revokes it. The per-frame flag above falls false
-            // again on the next frame's first line; this one must not, or the
-            // pill strobed at every reset frame.
-            if(m_fgDoublingActive)m_fgDoublingEstablished=true;
-            return presented;
+
+            // The generated Present and the source draw it unlocks are owed
+            // to the message loop at their slots on the shared clock.
+            m_fgPending[0].pending=true;
+            m_fgPending[0].generated=true;
+            m_fgPending[0].doubling=false;
+            m_fgPending[0].probe=probeDue;
+            m_fgPending[0].at=generatedAt;
+            m_fgCadenceSlot=slot;
+            m_fgCadenceProbeSource=probeDue;
+            m_fgCadenceDoubling=m_playbackFrameGen&&showGenerated;
+            m_fgCadenceSourceAt=sourceAt;
+            return true;
         }
         // A raw diagnostic takes the ordinary present below, not the
         // frame-generation one. The island has already run for this frame and
@@ -2690,7 +2686,8 @@ bool D3D12Renderer::RecordAndPresentFrame(uint32_t slot,ID3D12GraphicsCommandLis
             // present of the generated frame when there is one, of the source
             // otherwise.
             m_fgDoublingActive=false;
-            if(!RecordFrameGenPresentDraw(cmd,slot,showGenerated)) return false;
+            if(!RecordFrameGenPresentDraw(cmd,slot,showGenerated,
+                                          m_swapchain->GetCurrentBackBufferIndex())) return false;
             if(!DeviceHR(cmd->Close(),"Close frame command list")) return false;
             {ID3D12CommandList*ls[]={cmd};m_queue->ExecuteCommandLists(1,ls);}
             return PresentSwapchain("Present");
@@ -4360,15 +4357,17 @@ bool D3D12Renderer::RecordFrameGenUpscale(ID3D12GraphicsCommandList* cmd)
 }
 
 bool D3D12Renderer::RecordFrameGenPresentDraw(ID3D12GraphicsCommandList* cmd, uint32_t slot,
-                                              bool generated)
+                                              bool generated, uint32_t backbuffer)
 {
-    // One present draw into the current backbuffer, with everything the
+    // One present draw into the caller's backbuffer, with everything the
     // non-generation present sets. `generated` selects the island's BGRA8
     // output (or the matcher's FP16 one when the island is gone); otherwise the
     // normal chain output is drawn exactly as the stock present does.
+    // The caller picks the buffer: a cadence pair records both draws before
+    // either Present, so asking swapchain here would give both the same one.
     const present_scale::Target target = CurrentPresentTarget();
     RecordVsr(cmd, slot, target);
-    const uint32_t bi = m_swapchain->GetCurrentBackBufferIndex();
+    const uint32_t bi = backbuffer;
     Barrier(cmd, m_backbuffers[bi].Get(), D3D12_RESOURCE_STATE_PRESENT,
             D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_VIEWPORT vp{0, 0, float(target.width), float(target.height), 0, 1};
@@ -4629,6 +4628,14 @@ void D3D12Renderer::ReadFrameGenDiagnostics()
     };
     const int probe = readFlag(L"DLSS5_FG_BLACK_PROBE");
     if (probe >= 0) m_fgProbeMode = probe > 2 ? 2 : probe;
+    // Timing-only trace for the shared cadence clock: no GPU readback, so it
+    // can be left on while measuring a real film. Prints each half's target
+    // and actual Present time and the gap since the previous half.
+    if (readFlag(L"DLSS5_FG_CADENCE_TRACE") == 1) {
+        m_fgCadenceTrace = true;
+        LOG("Playback frame generation: DLSS5_FG_CADENCE_TRACE=1 - logging "
+            "each half's scheduled vs actual Present time (CADENCE-TRACE).");
+    }
     // RETIRED with context #2: the generated half is interpolated at the
     // output rung and has no upscale left to disable. Reading the old variable
     // only lets a stale field-log recipe explain itself. m_fgGenUpscaleAllowed
@@ -4716,6 +4723,21 @@ void D3D12Renderer::TraceCadencePresent(bool generated)
         << " t_us=" << std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count()
         << " FG-TIMING-PROBE");
+}
+
+void D3D12Renderer::TraceCadenceSchedule(const char* half,
+                                         std::chrono::steady_clock::time_point at){
+    if(!m_fgCadenceTrace)return;
+    const auto now=std::chrono::steady_clock::now();
+    const int64_t actual=std::chrono::duration_cast<std::chrono::microseconds>(
+        now.time_since_epoch()).count();
+    const int64_t target=std::chrono::duration_cast<std::chrono::microseconds>(
+        at.time_since_epoch()).count();
+    LOG("FG-CADENCE: "<<half<<" target_us="<<target<<" actual_us="<<actual
+        <<" err_us="<<(actual-target)
+        <<" since_last_us="<<(m_fgCadenceLastPresentUs?actual-m_fgCadenceLastPresentUs:0)
+        <<" CADENCE-TRACE");
+    m_fgCadenceLastPresentUs=actual;
 }
 
 bool D3D12Renderer::EnsureFrameGenProbeResources()
@@ -6926,28 +6948,59 @@ bool D3D12Renderer::PresentSwapchain(const char*what, UINT syncInterval){
     return DeviceHR(hr,what);
 }
 double D3D12Renderer::DeferredPresentRemainMs() const{
-    if(!m_fgDeferredPending)return 0.0;
+    const FgPendingPresent*earliest=nullptr;
+    for(const auto&p:m_fgPending)
+        if(p.pending&&(!earliest||p.at<earliest->at))earliest=&p;
+    if(!earliest)return 0.0;
     const auto now=std::chrono::steady_clock::now();
-    if(now>=m_fgDeferredAt)return 0.0;
-    return std::chrono::duration<double,std::milli>(m_fgDeferredAt-now).count();
+    if(now>=earliest->at)return 0.0;
+    return std::chrono::duration<double,std::milli>(earliest->at-now).count();
 }
-// The second half of a cadence pair. The source frame's list has been on the
-// queue since the frame was recorded - only the Present was held back - so this
-// is the same call RecordAndPresentFrame used to make inline, just later and
-// with the doubling flags published here instead. Called from the message loop
-// once DeferredPresentRemainMs() has run out, and from the top of the next frame
-// as a backstop: an outstanding present means the backbuffer still shows the
-// source frame, and the next frame's backbuffer would be that same buffer.
+// Whichever half of a cadence pair comes next on the shared clock. Called from
+// the message loop once DeferredPresentRemainMs() has run out, and from the top
+// of the next frame as a backstop.
 bool D3D12Renderer::FlushDeferredPresent(){
-    if(!m_fgDeferredPending)return true;
-    m_fgDeferredPending=false;
-    TraceCadencePresent(false);
-    if(m_fgDeferredProbe){ProbeSourcePresent();m_fgDeferredProbe=false;}
-    const bool presented=PresentSwapchain("Present source frame");
-    m_fgDoublingActive=m_fgDeferredDoubling&&m_playbackFrameGen&&presented;
-    if(m_fgDoublingActive)m_fgDoublingEstablished=true;
-    m_fgDeferredDoubling=false;
-    return presented;
+    FgPendingPresent*next=nullptr;
+    for(auto&p:m_fgPending)
+        if(p.pending&&(!next||p.at<next->at))next=&p;
+    if(!next)return true;
+    const FgPendingPresent due=*next;
+    next->pending=false;
+    TraceCadencePresent(due.generated);
+    TraceCadenceSchedule(due.generated?"generated":"source",due.at);
+    if(!due.generated){
+        // The source draw was recorded when the generated Present rotated the
+        // chain; only its Present is left.
+        if(due.probe)ProbeSourcePresent();
+        const bool presented=PresentSwapchain("Present source frame");
+        if(due.doubling){
+            m_fgDoublingActive=m_playbackFrameGen&&presented;
+            if(m_fgDoublingActive)m_fgDoublingEstablished=true;
+        }
+        return presented;
+    }
+    // Generated half: its draw is already on the queue. Present it first -
+    // only AFTER the rotation is the next backbuffer guaranteed writable - then
+    // record the source draw into that buffer and queue its Present on the
+    // same clock. The trace and probe run before the Present, when the
+    // backbuffer still holds the generated frame.
+    if(due.probe)ProbeGeneratedPresent();
+    if(!PresentSwapchain("Present generated frame",1u))return false;
+    const uint32_t slot=m_fgCadenceSlot;
+    auto*present=m_presentCmds[slot].Get();
+    if(!DeviceHR(present->Reset(m_presentAllocators[slot].Get(),nullptr),
+                 "Reset source present list"))return false;
+    ID3D12DescriptorHeap*ph[]={m_srvHeap.Get()};present->SetDescriptorHeaps(1,ph);
+    if(!RecordFrameGenPresentDraw(present,slot,false,
+                                  m_swapchain->GetCurrentBackBufferIndex()))return false;
+    if(!DeviceHR(present->Close(),"Close source present list"))return false;
+    {ID3D12CommandList*ls[]={present};m_queue->ExecuteCommandLists(1,ls);}
+    m_fgPending[1].pending=true;
+    m_fgPending[1].generated=false;
+    m_fgPending[1].doubling=m_fgCadenceDoubling;
+    m_fgPending[1].probe=m_fgCadenceProbeSource;
+    m_fgPending[1].at=m_fgCadenceSourceAt;
+    return true;
 }
 bool D3D12Renderer::WaitForFenceValue(uint64_t value,uint64_t* stageWaitNanos){
     if(!value)return true;

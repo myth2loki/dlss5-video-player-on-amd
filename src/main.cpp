@@ -4057,7 +4057,14 @@ private:
     void ServiceDeferredPresent(){
         while(m_renderer&&m_renderer->DeferredPresentPending()){
             const double remain=m_renderer->DeferredPresentRemainMs();
-            if(remain<=0.0)break;
+            if(remain<=0.0){
+                // One cadence pair owes two Presents on the shared clock.
+                // Present the due half here and keep servicing: returning to
+                // the tick would leave the second half waiting up to a whole
+                // source interval and put the uneven gap back.
+                m_renderer->FlushDeferredPresent();
+                continue;
+            }
             MSG message{};
             bool quit=false;
             while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){
@@ -4075,8 +4082,6 @@ private:
             if(quit){PostQuitMessage(static_cast<int>(message.wParam));break;}
             m_tickSleeper.SleepMs(remain>3.0?3:1);
         }
-        if(m_renderer&&m_renderer->DeferredPresentPending())
-            m_renderer->FlushDeferredPresent();
     }
 
     static constexpr UINT_PTR kActivityTimerId=0xD155;
