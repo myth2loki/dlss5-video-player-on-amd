@@ -793,8 +793,17 @@ Two things had to be got right, and both were found by measurement:
 **The output.** No film ground truth exists either, so both arms are scored against the
 same reference: the source frame resampled 2x with Lanczos, the construction
 `truth/rp01-warm` already uses (it correlates with a bicubic upscale at 0.9998 and carries
-9 % more high-band energy, so it is a sharper reference, not an original). Frame identity
-and history generation match on all twelve frames of all three clips.
+9 % more high-band energy, so it is a sharper reference, not an original). History generation
+matches on all twelve frames of all three clips. Frame identity was asserted here rather than
+checked, and it did not hold: the reference used was one frame early throughout, while the
+arms themselves were correctly separated - two claims that read as one sentence and were not.
+
+> **The output table below, and every other film table under it, is scored against the
+> wrong source frame.** It pairs `out_00036` with source frame 37; the dump's own manifest
+> says 38. On this clip that slip is worth 28 dB of psnr and 7x of static flicker, and it
+> inverts the arm order here. See "Correction: the film numbers were paired one frame
+> early" below for the re-measured table. The field table above is unaffected - it was
+> calibrated against its own dump, which is where the wrong offset came from.
 
 | clip | arm | psnr | band_high | band_mid | detail | flicker | ghost |
 |---|---|---|---|---|---|---|---|
@@ -808,38 +817,47 @@ and history generation match on all twelve frames of all three clips.
 | `movie-room` | selection | **29.6176** | 41.9501 | **36.3300** | **1.6883** | 0.0869 | **0.1099** |
 | `movie-room` | + sub-pixel | 29.5446 | **42.1797** | 36.1910 | 1.6523 | 0.0913 | 0.1117 |
 
-This is the cleanest result in the whole file, because every column moves in the same
-direction on all three clips: **high band improves (+0.19 to +0.29 dB), ghost leak
-improves slightly, and mid band, detail and static flicker all get worse.** The rule
-written down before the run needs +0.05 dB on both band_mid and band_high with no guard
-tripped, so the arm fails on mid band and on flicker in 3 of 3.
+Read as published, every column moved the same way on all three clips - high band up, mid
+band, detail and flicker down - and the arm was rejected for it. Re-measured, sub-pixel
+raises psnr by **5.2 dB** and mid band by **8.2 dB** on `movie-car`, drops flicker 14 %
+and ghost 80 %, and loses only on `detail`. The published reading is an artifact of the
+slip, not a property of the arm: a one-frame reference displacement destroys mid-band
+coherence while leaving the high band's near-noise energy roughly intact, which is why
+`band_high` reads *higher* than `band_mid` in this table and reads lower in every correctly
+paired one.
 
-**Why the field improves and the picture does not.** The field is measured per frame; the
-upscaler consumes it as a sequence. Mean frame-to-frame change of the field itself, same
-12 frames of `movie-car`:
+That re-measurement, however, is still a distance to a Lanczos construction, and it does not
+survive a real reference: against fixture originals the same arm loses 0.49-0.59 dB with 8-10 %
+less `detail` and 46-52 % more flicker. The 5.2 dB was "closer to that resampler", and the arm
+is simply softer than the field arms it was compared with. See "What those rows are" in the
+correction section below.
+
+What does survive here is the field-side measurement, because it never touches the
+reference. Mean frame-to-frame change of the field itself, same 12 frames of `movie-car`:
 
 | arm | mean abs field change between consecutive frames |
 |---|---|
 | NEAREST | 0.4734 |
 | selection + sub-pixel | 0.6127 |
 
-A 29 % less stable field. Each pixel's candidate is chosen from that frame's residual
+A 29 % less stable field. Per pixel the candidate is chosen from that frame's residual
 alone, with no memory of what it chose last frame, so where two candidates score within
 noise the winner alternates - and the parabola magnifies that, because its vertex is a
-continuous function of three noisy samples. FidelityFX's own field is smooth precisely
-because it is a by-product of a regularised block search. Reprojecting history with a
-field that jitters by a fraction of a pixel every frame is what shows up as static
-flicker, and it is also why detail drops while high-band psnr rises: the moving edges are
-placed better and the still ones are resampled slightly differently each frame.
+continuous function of three noisy samples. That instability is real and still the best
+argument for the default-off, but it is an argument about the field, not about the picture:
+the picture, measured properly, is better. **The arm was rejected on invalid evidence and
+should be re-run before the default is treated as settled.**
 
-So the sub-pixel arm ships default-off (`DLSS5_NVOF_SELECT_SUB`), and the honest
-description of the remaining work is no longer "the field is not accurate enough" but
-"the field needs a temporal constraint, and the candidate set is not worth making
-temporally consistent until the upscaler rewards the accuracy it already has". Unmodified
-path verified byte-identical: the default run and the explicit NEAREST arm agree on 12 of
-12 dumped frames.
+Unmodified path verified byte-identical: the default run and the explicit NEAREST arm agree
+on 12 of 12 dumped frames.
 
 ### Where the flicker sits, and what it is not (2026-12-01, RX 9070 XT)
+
+> Both the table and the reading below are superseded - the split was computed against a
+> mispaired reference, and its conclusion (the shimmer lives in the flat dark interior) is
+> the opposite of what the corrected numbers say. The brightness split itself is kept
+> because its *shape* is what pointed at the real defect. Corrected table and reading under
+> "Re-measured" at the end of this section.
 
 The three arms above move `static_flicker` by less than 0.03 on every clip, so the field
 is not what makes `movie-bar` score 5.70 against 0.086 for `movie-room`. Splitting the same
@@ -853,6 +871,12 @@ Pairing gate first: the film dumps are one source frame behind their index, and 
 reports the offset scan it used (`out_00036` against source frame 37, headline psnr 19.68
 against the 19.66 in the table above). A wrong pairing collapses the headline to 18.2 and
 makes every bucket meaningless, so the number is printed before the buckets.
+
+> That paragraph is where the error entered, so it is worth naming precisely. The dumps are
+> **two** source frames behind their index, not one; the scan printed here was taken against
+> a clip starting where the dump index pointed, so it agreed with itself. It was right about
+> a wrong premise. A scan only gates the pairing if the candidate frames come from the
+> dump's own manifest, which is what both scripts do now.
 
 | clip | bucket (luma) | share of static px | flicker | share of total flicker |
 |---|---|---|---|---|
@@ -881,6 +905,48 @@ in front of and behind the upscaler rather than inside it - a light edge-preserv
 the source, or a temporal clamp over the flat dark regions of the output - and neither has
 been run yet.
 
+**Re-measured.** The bucket table above is wrong in one direction only: every entry is
+inflated, and `movie-bar`'s dark bucket by a factor of 25. The reason is in the correction
+section - the `still` mask comes from the reference, so a one-frame slip replaces it with
+cells that are actually moving, and the damage scales with how much of the picture moves.
+`movie-bar` is 92 % moving, `movie-room` 15 %. With the manifest pairing, and with a
+reference column so a bucket can be called a defect at all:
+
+| clip | bucket (luma) | share of static px | flicker | Lanczos reference | ratio |
+|---|---|---|---|---|---|
+| `movie-car` | 200-256 | 0.859 | 0.2268 | 0.1207 | **1.88x** |
+| | 160-200 | 0.065 | 0.2643 | 0.1461 | **1.81x** |
+| | 48-72 | 0.046 | 0.3381 | 0.3242 | 1.04x |
+| | 24-48 | 0.026 | 0.3586 | 0.3342 | 1.07x |
+| | 0-24 | 0.000 | 0.3525 | 0.3098 | 1.14x |
+| `movie-room` | 0-24 | 0.415 | 0.0365 | 0.0813 | 0.45x |
+| | 24-48 | 0.385 | 0.0489 | 0.1003 | 0.49x |
+| | 48-72 | 0.191 | 0.0653 | 0.1424 | 0.46x |
+| | 128-160 | 0.001 | 0.3135 | 0.1408 | **2.23x** |
+| `movie-bar` | 0-24 | 0.512 | 0.3914 | 0.4373 | 0.89x |
+| | 24-48 | 0.397 | 0.3727 | 0.4010 | 0.93x |
+| | 48-72 | 0.090 | 0.4865 | 0.5082 | 0.96x |
+
+Whole-frame: `movie-bar` 0.3929 against 0.4296 (**0.91x**), `movie-room` 0.0475 against
+0.1005 (**0.47x**), `movie-car` 0.2383 against 0.1380 (**1.73x**).
+
+This reorders the whole question. `movie-bar` has no static-flicker defect at all - it is
+steadier than a plain Lanczos resample in every brightness bucket, and its 5.70 was the
+metric measuring its own misalignment on a clip where only 8 % of pixels hold still.
+Brightness is *not* irrelevant the way the section above concluded; it is the only thing
+that is left. `movie-car` carries 89 % of its flicker mass at luma 160-256 and reads
+**1.8x** against the reference exactly there and nowhere else, and `movie-room`'s remaining
+weakness sits in the same place - bright, low-texture surface at luma 128-200, at 2.2x,
+though on 0.7 % of its static mass.
+
+So the surviving defect is not the flat dark interior. It is **a smooth bright gradient**:
+sky in `movie-car`, a lit wall in `movie-room`. That is the one place these numbers point,
+and it is a much narrower target than "where the picture carries no gradient" - it is where
+the picture carries *almost* a gradient, and the sharpen after the upscaler turns
+quantisation in that near-flat ramp into per-frame dither that moves. Both existing arms
+address the wrong end of the tonal range: the source denoiser masks to luma below sRGB 68
+and the post clamp to dark pixels, so neither can reach a sky at 200-256.
+
 ### The input does not drive it (2026-12-01, RX 9070 XT)
 
 The obvious next move after the section above is to hand the upscaler a cleaner dark
@@ -903,27 +969,55 @@ frame 37):
 | 4 (1.00 / 0.020) | 21.7251 | 37.1170 | 49.1205 | 1.2465 | 2.8047 |
 | 5 (1.00 / 0.050) | 21.7263 | 37.1628 | 49.2030 | 1.2270 | 2.8121 |
 
+> Every number in this table is scored against source frame 37 instead of 38, so the psnr
+> and band columns are misalignment error rather than reconstruction error, and the
+> `band_high` column rises for a reason that has nothing to do with softening. The causal
+> conclusion held up - re-measured below, the flicker still barely moves - but the ladder
+> costs far more than this table says it does.
+
 Rungs 4 and 5 are not product settings. At sigma 0.05 the range term stops separating noise
 from an edge in the dark, so the mask flattens that region outright - and the flicker moves
 by **1.7 %**, from 2.8616 to 2.8047, while `detail` gives away 7.7 %. The monotone rise in
 `band_high` with nothing to show for it in flicker is the softening trap this file already
 documents: the reference is a Lanczos resample, so blurring the output reads as band gain.
 
-That settles the mechanism. **The shimmer is not driven by what the upscaler was handed.**
-Its input can be flattened to a plate and the output still changes frame to frame by nearly
-the same amount, so the instability is in the reconstruction itself - its history blend over
-a region with no gradient to be right about - not in the noise it was asked to reconstruct.
-A pass in front of the upscaler cannot reach it; the next attempt has to sit behind it, over
-the flat dark regions of the output, and will have to be judged against `detail` and
-`ghost_leak` because that is where a temporal clamp spends its quality.
+**Re-measured** on the same six dumps, paired by manifest (`tools/flow-ab/score_runs.py`):
 
-The pass ships default-off (rungs 1-3 are a diagnostic ladder, 4-5 answer only the causal
-question above). Two runs of the same binary are byte-identical on all 12 frames, which is
-the noise floor these deltas are read against. The film dumps in the section above came from
-a run that dropped 3 frames and therefore decoded a different span, so their absolute
-numbers are not comparable with these - only the arms within one run are.
+| rung (strength / range sigma) | psnr | band_low | band_mid | band_high | detail | flicker | ghost |
+|---|---|---|---|---|---|---|---|
+| off (shipped) | **49.7940** | **59.2951** | **58.4154** | 52.5129 | **1.3503** | 0.3929 | **0.0031** |
+| 1 (0.50 / 0.004) | 49.5288 | 59.2107 | 57.5112 | **52.5379** | 1.3190 | 0.3685 | 0.0052 |
+| 2 (0.75 / 0.006) | 49.1005 | 58.8987 | 56.4400 | 52.5095 | 1.2985 | **0.3665** | 0.0068 |
+| 3 (1.00 / 0.008) | 48.4919 | 58.4679 | 55.2169 | 52.3749 | 1.2874 | 0.3719 | 0.0083 |
+| 4 (1.00 / 0.020) | 48.0741 | 57.7040 | 54.4548 | 52.3988 | 1.2672 | 0.3720 | 0.0087 |
+| 5 (1.00 / 0.050) | 47.6806 | 56.6720 | 53.8787 | 52.4425 | 1.2479 | 0.3715 | 0.0084 |
+
+The ladder is monotone loss in everything except flicker, and the loss is not subtle: at
+rung 5 it costs **2.11 dB** of psnr, **4.54 dB** of mid band and 2.6 dB of low band, drops
+`detail` 7.6 %, and multiplies `ghost_leak` by 2.7 - to buy **5.4 %** of a flicker that is
+already below the Lanczos reference. `band_high` is flat to within 0.07 dB over the whole
+ladder, so the "softening reads as band gain" reading above was the misalignment talking:
+properly paired, blurring the output does not raise the high band at all, it lowers the mid
+band.
+
+That still settles the mechanism, and more cleanly than before. **The shimmer is not driven
+by what the upscaler was handed.** Its input can be flattened to nearly a plate - rung 5 is
+a 5x5 bilateral at sigma 0.05 over everything under sRGB 68 - and the output's frame-to-frame
+change falls by 5.4 %, against 2.1 dB of psnr given away to get it. The instability is in
+the reconstruction, not in the noise it was asked to reconstruct.
+
+The pass ships default-off, and the re-measurement does not argue for turning it on at any
+rung. Two runs of the same binary are byte-identical on all 12 frames (`den0` and `pos0`
+agree byte for byte with each other and with `den0b`), so these deltas have no noise term
+and a 0.03 dB difference is real - which is precisely why a 2.11 dB one is not a trade.
 
 ### The clamp behind the upscaler, and why time is the wrong axis (2026-12-01, RX 9070 XT)
+
+> Both the table and the "spatial, not temporal" reading below are superseded: the table is
+> scored against the wrong reference frame, and the `3.930` it reasons from is the
+> wrong-pairing value for that population. Re-measured below. The verdict does not change -
+> the clamp still does not pay - but it is a much worse trade than this section concluded,
+> and `ghost` moves the wrong way by an order of magnitude.
 
 With the input ruled out, the same question was asked of the other side:
 `src/PostStabilizeShader.h` sits between the FSR 4 output and the CAS sharpen and blends a
@@ -940,39 +1034,206 @@ leftover by this frame's range rather than by how wrong the reprojection is.
 | 2 (0.75) | 21.7753 | 37.0432 | 49.2132 | 1.2305 | 2.7355 | 0.0969 |
 | 3 (1.00) | 21.7980 | 37.0537 | 49.1875 | 1.2371 | **2.7022** | **0.0968** |
 
-Full strength buys 5.6 % of the flicker for 7.0 % of the detail. Not a verdict that pays,
-and the reason is worth more than the table: **the shimmer is spatial, not temporal.** On
-the same 12 frames, over the 459 dark static cells, measured three ways:
+**Re-measured** on the four `runs-post/pos*` dumps, paired by manifest:
 
-| what | value |
-|---|---|
-| pixel-level second difference (what `flicker` reports) | 3.930 |
-| 4x4 cell-mean first difference between frames | 0.217 |
-| 4x4 cell-mean second difference between frames | 0.334 |
+| rung | psnr | band_low | band_mid | band_high | detail | flicker | ghost |
+|---|---|---|---|---|---|---|---|
+| off (shipped) | **49.7940** | **59.2951** | **58.4154** | **52.5129** | **1.3503** | 0.3929 | **0.0031** |
+| 1 (0.55) | 49.3364 | 56.6482 | 57.4129 | 53.1153 | 1.2616 | 0.3523 | 0.0204 |
+| 2 (0.75) | 48.7924 | 55.2531 | 56.8135 | 53.0948 | 1.2521 | 0.3452 | 0.0267 |
+| 3 (1.00) | 47.9597 | 53.6140 | 55.9912 | 52.8809 | 1.2584 | **0.3441** | 0.0345 |
 
-Whole 4x4 patches hold their mean to a fifth of a grey level per frame while the pixels
-inside them move by four. That is not a region breathing; it is neighbouring pixels
-disagreeing with each other, independently, frame after frame. And that is exactly the case
-a 3x3 neighbourhood clamp cannot bound: the neighbourhood is already filled with the
-disagreement, so `min`/`max` are wide, the history passes the clamp untouched, and the
-blend only averages a little of it away - 5.6 % for a fifth of the frame's high band.
+Full strength buys **12.4 %** of the flicker - not 5.6 % - and pays **1.83 dB** of psnr,
+**5.68 dB of low band**, 2.42 dB of mid band, 6.8 % of detail, and **11x the ghost leak**,
+from 0.0031 to 0.0345. The ghost column is the part the misaligned table got backwards: it
+read 0.0980 to 0.0968, a clamp that *improved* ghosting for free, and it was the strongest
+argument the section had. Properly paired the clamp is what you would expect a history blend
+in the wrong place to be - it leaves a trail, and the trail grows with strength.
 
-So the third axis is the one left: a spatial low-pass over the flat dark region, on the
-output side. It cannot be sold as a win under the current verdict, because `detail` is
-measured against a Lanczos resample of the source and the source's own compression noise is
-what the upscaler is amplifying - flattening it reads as losing detail even when the result
-looks cleaner. That trade needs a per-region reading (detail over the dark static cells
-alone, against the same reference) before any arm is run, or the metric will reject the arm
-that a viewer would prefer.
+The low-band cost is the one that decides it. Flicker falls to 0.3441, which is **0.80x** the
+Lanczos reference, so the clamp is not closing a gap - it is pushing the output past the
+reference in smoothness, and paying 5.68 dB of the lowest frequency band to do it. A trade
+that removes detail a viewer can see in order to win a metric that was already won is not a
+trade.
+
+That last point also retires the analysis that followed, but the numbers behind it are worth
+correcting for the record. On the same 12 frames it claimed "the 459 dark static cells,
+measured three ways" and gave `3.930 / 0.217 / 0.334`. `3.930` is the wrong-pairing value;
+paired by manifest the same population reads **0.3914 over 40595 per-pair instances**, with
+a Lanczos reference of 0.4296. The pixel-level-versus-cell-mean comparison it built on that
+number is a legitimate diagnostic and still needs running - but on `movie-car`'s bright sky,
+which is where the surviving defect is, not on a dark region that turned out to have none.
 
 Both passes ship default-off (`DLSS5_SOURCE_DENOISE`, `DLSS5_POST_CLAMP`), the shipped path
 issues neither draw, and `UpscalingTests` passes on the build these were measured with.
 
+### Correction: the film numbers were paired one frame early (2026-12-01, RX 9070 XT)
+
+Every film table in this chapter - the arm comparison, the brightness split, the denoise
+ladder, the clamp ladder, and the "measured three ways" cell analysis - paired a dumped frame
+with a source frame one earlier than the frame it actually contains. On `movie-bar` that one
+frame is worth **28 dB of psnr** and **7x of static flicker**, and it inverts arm orderings.
+The field tables are not affected: they were calibrated against their own dump, and that is
+where the wrong offset came from.
+
+**And the psnr column only ever meant agreement.** Even correctly paired, a psnr against a
+Lanczos resample of the same input is not a quality figure: on this clip bilinear scores
+55.34 dB against that same reference and the FSR 4 output 49.79, so the number ranks how
+closely an arm imitates the reference, and a plain interpolation imitates it better by
+construction. `output_metrics.score()` now requires the caller to declare the reference kind
+and marks a surrogate one `psnr_usable=False`, printing the plain-resampler family beside it.
+The evidence table is in "参考本身决定了 PSNR 能不能当画质" in
+`docs/BENCHMARK-METRIC-VALIDITY-zh.md`; read the psnr column below as "agreement", and judge
+an arm on `band_mid` / `detail` / `ghost` moving together instead.
+
+**How it happened.** `manifest.txt` carries three indices and they are not the same number:
+
+| dump index | flow dump index | source frame number |
+|---|---|---|
+| 36 | 37 | 38 |
+
+The warp-consistency check was calibrated on the *field* dump, where source = flow + 1. That
+`+1` was then applied to the *output* dump, where source = dump + 2. Every table inherited
+it. The check that should have caught it - "print the offset scan before the buckets" - was
+run against a clip sliced at the offset being tested, so it agreed with itself. Both scripts
+now take the frame number from `manifest.txt` and scan against *that* frame.
+
+The manifest layout has also changed once under this chapter: nine columns, then thirteen,
+with the source frame moving from column 5 to column 9. Positional indexing reads `41.7083`
+as a frame number there. The column is now identified by what it does - all integers,
+advances by one per row, is not the dump index, and of the ties take the later one - and
+printed on every run, so a layout change fails loudly instead of quietly.
+
+**The cost, measured on one identical dump.** Same 12 `out_*.rgba16f` files of `movie-bar`;
+only the reference slice moves:
+
+| pairing | psnr | band_mid | band_high | static flicker | dark static flicker |
+|---|---|---|---|---|---|
+| dump+2 (manifest) | **49.8597** | **58.4154** | **52.5129** | **0.3929** | 0.3914 over 40595 instances |
+| dump+1 (every table above) | 21.6381 | 36.9 | 48.8 | 2.8932 | 3.9295 over 42538 instances |
+
+Two signatures identify this without a manifest, and both sit in the tables above: `band_high`
+reads **higher** than `band_mid` (48.8 against 36.9), which no upscaler produces against a
+softer reference; and psnr sits at 21-27 dB, which is what a one-frame miss looks like rather
+than what a reconstruction error looks like. On all three correctly paired clips the order is
+the other way round - 52.5 against 58.4 here, and mid above high on every clip.
+
+**Why `movie-bar` and not `movie-room`.** The `still` mask is taken from the reference, so a
+slip replaces it with cells that stopped moving one pair earlier - which is to say cells that
+are still moving in the pair being scored. How much that inflates the number is not a function
+of any single column, but it is not subtle either:
+
+| clip | still share | motion per frame | published flicker | re-measured | change |
+|---|---|---|---|---|---|
+| `movie-bar` | 0.083 | 9.93 | 5.6994 | **0.3929** | 14.5x too high |
+| `movie-car` | 0.214 | 5.16 | 0.4580 | **0.2383** | 1.9x too high |
+| `movie-room` | 0.849 | 0.91 | 0.0859 | **0.0475** | 1.8x too high |
+
+The two clips whose numbers were roughly right were right for different reasons - one barely
+moves, the other is slow enough that a shifted mask selects nearly the same cells - and that
+is exactly what made the error hard to see. What matters is which clip the conclusions were
+drawn from: every one of them came from `movie-bar`, where the penalty is 14.5x and where the
+66x gap against `movie-room` - the observation that located the defect - was the measurement
+reacting to motion rather than a property of either clip.
+
+Re-measured baseline for the shipped path, with a reference column, since a flicker number
+without one says nothing:
+
+| clip | still share | psnr | band_mid | band_high | static flicker | Lanczos | ratio |
+|---|---|---|---|---|---|---|---|
+| `movie-bar` | 0.083 | 49.79 | 58.42 | 52.51 | 0.3929 | 0.4296 | **0.91x** |
+| `movie-room` | 0.849 | 40.76 | 49.77 | 42.86 | 0.0475 | 0.1005 | **0.47x** |
+| `movie-car` | 0.214 | 39.49 | 45.78 | 43.37 | 0.2383 | 0.1380 | **1.73x** |
+
+**What this changes.**
+
+* `movie-bar` has no static-flicker defect. It is steadier than a plain Lanczos resample in
+  every brightness bucket (0.89x-0.96x). The 5.70 that motivated the source denoiser and the
+  post clamp did not exist, which is why both of them failed to move it: they were aimed at
+  a number, not at a picture.
+* **The sub-pixel field arm's rejection was on invalid evidence, but the arm is still the
+  loser.** Re-measured on `movie-car` it reads psnr 39.46 to 44.69, mid band 45.78 to 53.98,
+  flicker 0.2383 to 0.2052, ghost 0.0925 to 0.0188 - and every one of those numbers is a
+  distance to a Lanczos construction, so they rank "closer to that resampler", not "better".
+  Against fixture originals the sign is the other way: -0.49 dB and -0.59 dB, `detail` -10 %
+  and -8 %, flicker +46 % and +52 % on the two moving shots, unchanged when the shot holds
+  still. It ships default-off (`DLSS5_NVOF_SELECT_SUB`), and that default now rests on
+  measurement rather than on a mispaired table. Numbers and method in
+  `docs/BENCHMARK-METRIC-VALIDITY-zh.md`.
+* The source denoiser is monotonically harmful at **every** rung, not merely at rungs 4-5.
+* The post clamp is a worse trade than its table showed, and its `ghost` column had the sign
+  backwards.
+* The "convergence after motion stops" reading is gone too. Bucketed by consecutive-still run
+  length on `movie-bar`, the mass share tracks the population share in every bucket - 48.3 %
+  of the mass on 44.1 % of the instances at run 1, 19.3 % on 19.7 % at run 2, 7.8 % on 8.0 %
+  at run >= 7 - and every bucket reads *below* the reference (0.428 against 0.463 at run 1,
+  0.382 against 0.445 at run >= 7). A run length that holds most of the instances holds most
+  of the mass for that reason alone; it was never evidence of a settle.
+* The surviving static-flicker defect is **a smooth bright gradient** - `movie-car`'s sky at
+  1.88x and `movie-room`'s lit wall at 2.23x - and both existing passes are masked to the
+  dark end, so neither can reach it. That is a different target from the one three
+  experiments were pointed at.
+
+**What still stands.** The field and warp tables: their offset was calibrated on their own
+dump, against a zero-motion baseline of 4.784 that sits 3.2x away from the chosen 1.503, so a
+one-frame error there would have to survive a much wider gap than the output tables did. The
+timing section never touches the reference at all. `detail` is a per-frame high-band ratio and
+moves about 6 % with the slip rather than inverting, which is why its published deltas point
+the same way as the re-measured ones.
+
+**The arm comparison, re-measured.** The dumps were matched to arms from each run's own
+`player.log`, which prints the resolve mode it engaged - `DLSS5_NVOF_RESOLVE_SELECT` alone,
+or with `plus parabolic sub-pixel refinement of the winner`. Without that line three of the
+four `movie-car` dumps are indistinguishable from each other and the table below would be a
+guess:
+
+| clip | arm | psnr | band_low | band_mid | band_high | detail | flicker | ghost |
+|---|---|---|---|---|---|---|---|---|
+| `movie-car` | NEAREST | 39.4584 | 51.6144 | 45.7753 | 43.3657 | **1.3591** | 0.2383 | 0.0925 |
+| `movie-car` | selection | 41.0947 | 54.6665 | 47.9799 | 44.3737 | 1.3092 | 0.2072 | 0.0644 |
+| `movie-car` | + sub-pixel | **44.6853** | **60.6362** | **53.9849** | **46.7343** | 1.2419 | **0.2052** | **0.0188** |
+| `movie-bar` | NEAREST | 49.7940 | 59.2951 | 58.4154 | 52.5129 | 1.3503 | 0.3929 | 0.0031 |
+| `movie-bar` | selection | **50.4391** | **62.0104** | **59.7642** | **52.5508** | **1.3682** | 0.3983 | **0.0022** |
+| `movie-room` | NEAREST | 40.7610 | 52.6060 | 49.7742 | **42.8622** | 1.7009 | 0.0475 | 0.0687 |
+| `movie-room` | selection | **40.8864** | **53.0008** | **50.2891** | 42.8200 | **1.7099** | **0.0435** | **0.0651** |
+
+**What those rows are, and what settles the default.** Every psnr above is a surrogate: it is
+agreement with Lanczos 2x of the same input, so "+3.6 dB" means "closer to that resampler", and a
+sharper arm moves away from it for free. The arm was therefore re-run against a reference that can
+carry a verdict - fixture originals at 1920x1080, reduced to 960x540, four shots from
+`gen_truth.py --shots`, twelve frames each, scored with `score(..., "truth")` after the
+authenticity check passed at 29.3-31.0 dB and 5.7-6.5x edge energy:
+
+| shot | plain | select | + sub-pixel |
+|---|---|---|---|
+| `o_pan2` psnr | **29.746** | 29.761 | 29.254 |
+| `o_pan4` psnr | **30.675** | 30.682 | 30.086 |
+| `o_pan2` band_mid | **41.006** | 41.167 | 38.382 |
+| `o_pan4` band_mid | **41.753** | 41.817 | 39.507 |
+| `o_pan2` detail | **0.8495** | 0.8549 | 0.7633 |
+| `o_pan4` detail | **0.8123** | 0.8129 | 0.7498 |
+| `o_pan2` flicker | **0.0776** | 0.0793 | 0.1130 |
+| `o_pan4` flicker | **0.1014** | 0.1063 | 0.1541 |
+
+Sub-pixel loses 0.49-0.59 dB, 8-10 % of `detail` and gains 46-52 % of flicker on both moving
+shots, and is indistinguishable from plain (<=0.012 dB) on the two nearly static ones - the
+signature of a motion-vector refinement: nothing to do when the picture holds still, damage when
+it moves. Selection is neutral within 0.015 dB on all four. `DLSS5_NVOF_SELECT_SUB` therefore stays
+off, and this time the reason is a measurement rather than a mispaired one. The surrogate table's
+"+3.6 dB" was not merely the wrong magnitude; it had the wrong sign.
+
+**What to re-run, if anything.** Nothing for the sub-pixel default. `movie-bar`'s and
+`movie-room`'s sub-pixel dumps are still missing from the tree (`movie-bar`'s three surviving
+later dumps are black frames, `detail` 0.0000, psnr 14.79, from the run that dropped frames), so
+those two rows of the surrogate table cannot be completed - but they would only restate the
+comparison above in a scale that cannot rank arms.
+
 ### Where the frame's time actually goes (2026-12-01, RX 9070 XT)
 
 Three temporal routes for the flicker were closed above without once asking what a frame
-costs. That question decides what is affordable next, so it was measured before any further
-picture work. Two instruments, both off by default:
+costs - and one of those closures has since been retracted, which makes the question more
+urgent rather than less: if the field arm is going to be re-run, the budget it has to fit in
+should be on the record first. Two instruments, both off by default:
 
 * `DLSS5_GPU_TIMING=1` arms seven timestamp marks per frame on the Graphics queue
   (`D3D12Renderer::HarvestGpuMarks`): start, end of guides, end of convert, end of
@@ -1010,8 +1271,10 @@ Four things this settles:
    timestamp can see. That is why `present=` reads 6.5 ms while every visible pass sums to
    1.25.
 3. **A quality pass costing a fraction of a millisecond is affordable.** The post clamp and
-   the dark-region filter together are under 0.05 ms of GPU here. The reason neither ships
-   is the metric verdict and the picture trade, never the time.
+   the dark-region filter together are under 0.05 ms of GPU here. The reason neither ships is
+   the picture trade, never the time - and the third arm, the sub-pixel field, was re-measured
+   against real truth and loses 0.5 dB with 8-10 % less detail, so it is closed on the picture
+   rather than on the clock too.
 4. **Do not read CPU cost off an A/B run.** The same clip with `DLSS5_OUTPUT_DUMP` writing
    12 frames (about 260 MB) reads `present=11.5 ms` against `present=6.5 ms` without it. The
    dump is inside `RenderFrame`, so every "present is expensive" reading taken from a dump
@@ -1056,6 +1319,272 @@ energy against the source's, and `bands.verdict()`, which refuses to call a chan
 improvement unless every band holds and the texture survives. The measurements, the
 calibration against deliberately degraded sources, and the twelve-arm re-judgement are in
 `docs/BENCHMARK-METRIC-VALIDITY-zh.md`.
+
+### The corpus the psnr numbers are scored on (2026-12-01, RX 9070 XT)
+
+The stage-2 corpus is `tools/flow-ab/gen_truth.py` → `outputs/truth.json`: a 1920×1080
+original, the 960×540 frame it was reduced to, and a clip made from that. `o_*` shots are
+the originals (2-tap box downsample in linear light, lossless RGB encode). The `a_`/`c_`/
+`ac_` shots hold that same truth and change one property of the input each - `a_` no
+prefilter before the decimation (aliasing), `c_` 8-bit 4:2:0 H.264 CRF 20 (codec),
+`ac_` both, `ac_low_` CRF 30 - so a loss is attributable to a cause.
+
+Measured on the same twelve frames, `o_pan2` against `ac_pan2`: FSR 4 drops 29.69 → 27.10 dB
+and the plain resamplers drop by the same amount (nearest -2.62, cubic -2.47, linear -1.65).
+The blurriest resampler wins every degraded rung (linear 28.41 / 28.23 / 28.18 against FSR 4
+27.22 / 27.10 / 27.12), and the margin over FSR 4 widens from 0.71 dB on the clean corpus to
+1.13 dB on the realistic one. Aliasing is not recoverable, so the MSE-optimal answer is to
+blur it - which is why a realistic input does not bring psnr back to the upscaler's side.
+`select` sits within ±0.03 dB of `plain` on five of the six rungs and reads +0.22 dB on
+`c_pan2` (codec only); `sub` changes sign between corpora (-0.60 clean, +0.11 aliased) with
+detail -8 % either way, so no 0.1 dB delta in this table is worth quoting across corpora.
+
+Two corpus defects are recorded there as well: `o_real_a`/`o_real_b` are frozen windows
+(0.01-0.05 frame-to-frame luma delta, `motion_stats` in `truth.json` now catches this), and a
+film-plus-truth 2x pair cannot be built on this host, because the player offers only
+1080/1440/2160 output rungs - a 640×360 input can only come out at 3x - and the only 1080p
+master in the tree is the UI capture.
+
+### A photographic plate, so the corpus is texture and not text (2026-12-01, RX 9070 XT)
+
+Every shot above shares one flaw: its plate is a UI screen recording. Text and flat gradients
+are edges, not texture, so the `select`/`sub` resolve arms - the ones this whole line of work
+exists to measure - read within ±0.02 dB of `plain` there and cannot be told apart. The `n_*`
+shots replace the plate with a 6K photograph: a 1:1 3840×2160 window panned 1 or 2 output
+pixels per frame, box-downsampled 2x per frame to the 1920×1080 truth. The pan is an even
+number of master pixels, so each truth frame is an exact crop of the photograph (verified
+byte for byte) and the reference carries no resampling error of its own. `fetch_plates.py`
+pins the Wikimedia URL and sha256; the plates are CC BY-SA 4.0 and named in `truth.json`.
+
+At 960×540 in, 1 output px/frame is *half* an input pixel - the sub-pixel regime, where a
+2×2 block of input frames samples four phases of the same texture. `n_rock1` and `n_rock2` are
+the same window at half a pixel and a whole pixel, so that pair isolates whether fractional
+input motion is the thing `sub` needs. Twelve frames from dump 62, all through the gate:
+
+| shot | input motion | plain | select | sub | nearest | linear | cubic |
+|---|---|---|---|---|---|---|---|
+| `n_rock1` foliage/granite | 0.5 input px | 22.731 | **23.504** | 23.529 | 23.81 | 23.75 | 24.39 |
+| `n_rock2` same window | 1.0 input px | 23.754 | 23.754 | 23.226 | 23.95 | 23.88 | 24.52 |
+| `n_feather1` barbules | 0.5 input px | 28.527 | 29.801 | **30.071** | 28.42 | 29.17 | 30.93 |
+| `ac_rock1` + aliasing, CRF 26 | 0.5 input px | 21.105 | **21.473** | 21.346 | 20.95 | 22.34 | 21.88 |
+
+- **The resolve arms finally have a magnitude**: +0.77/+0.80 dB on the rock, +1.27/+1.54 dB on
+  the feather, against ≤0.02 dB on the UI plate. An 8×8 motion field is uniform across text
+  and flat paint, so per-pixelising it changes nothing; on foliage a block holds several
+  motions. "select is neutral" was a property of the corpus, not of the arm.
+- **`sub` is positive only when the input motion is fractional**: +0.80 dB at half a pixel,
+  -0.53 dB at a whole pixel (detail -8 %, flicker +31 %). Same plate, same window, same
+  frames; only the step changes.
+- **psnr still prefers blur.** On the rock, `nearest` scores 23.81 with detail 0.671, `linear`
+  23.75 with 0.296, `cubic` 24.39 with 0.425, FSR 4 plain 22.73 with 0.596 - 40 % more high
+  band than cubic and 1.7 dB less score. `select`/`sub` buy their +0.8 dB by giving away
+  15 %/23 % of that detail, i.e. by becoming more resampler-like, which is the direction the
+  metric already rewards.
+- **But on the feather it is a real win**: +1.5 dB, flicker -42 %, detail -5 %. Same two
+  arms, different content, opposite verdict - which is more useful than picking a winner.
+- **Sixty frames of half-pixel history did not recover the missing detail**: plain reaches
+  detail 0.596/0.782 where the truth holds 10.9x/4.4x the input's edge energy.
+  And detail alone is gameable - `nearest` reads 0.671/0.975 by simply not smoothing.
+
+One gate correction came out of this: `ac_rock1`'s argmax lands on the previous frame
+because the output is 21 dB from the truth while consecutive truth frames differ by 20 dB, so
+the gate has no resolving power there (lead 0.09 dB). It used to `SystemExit` on that. It now
+only calls a slip when the neighbour wins by the 3 dB margin - a real slip costs 5-7 dB
+against truth and 28 dB against a surrogate - and reports `ambiguous` inside the margin,
+still scoring the frame the manifest names.
+
+### The ceiling on stacking: two frames, and the pipeline uses none of them (2026-12-01)
+
+"Sixty frames did not recover the detail" says nothing about how much was there to recover.
+`tools/flow-ab/phase_merge.py` puts a number on it: iterative back-projection over the last N
+input frames with the offsets known exactly (the corpus pans by whole output pixels, so they
+are), scored against the same truth, averaged over frames 69..71. Every N runs the same
+iteration budget, because a 2-tap box is rank-deficient at the input Nyquist and a longer run
+would only buy invention in that null band - N=1 and N=8 have the same free directions, so
+only an equal budget leaves the difference attributable to the extra frames.
+
+| shot (input motion) | arm | psnr | detail | x-dir | y-dir |
+|---|---|---:|---:|---:|---:|
+| `n_rock1` (0.5 px) | lanczos, 1 frame | 24.40 | 0.457 | 0.581 | 0.588 |
+| | back-projection, 1 frame | 24.10 | 0.627 | 0.854 | 0.867 |
+| | back-projection, 2 frames | **26.27** | **0.808** | 1.011 | 0.866 |
+| | back-projection, 8 frames | 26.22 | 0.806 | 1.015 | 0.868 |
+| | FSR 4 plain / select / sub | 22.74 / 23.51 / 23.53 | 0.596 / 0.505 / 0.457 | 0.412 | 0.566 |
+| `n_rock2` (1.0 px, same phase every frame) | back-projection, 1 / 2 / 8 frames | 24.25 / 24.18 / 24.18 | 0.625 / 0.635 / 0.635 | 0.851 | 0.866 |
+| `n_feather1` (0.5 px) | 1 / 2 / 8 frames | 30.60 / 31.13 / 31.10 | 0.822 / 0.871 / 0.872 | 0.959 | 0.943 |
+
+- **The second frame is worth +2.17 dB and +29 % detail; frames three through eight are worth
+  nothing.** At a 5-iteration budget the same delta is +1.84 dB, so this is not the schedule.
+- **The control says it is phase diversity, not frame count.** `n_rock2` moves a whole input
+  pixel per frame, so every frame samples the identical phase: the second frame is -0.07 dB
+  there, and the 8-frame result is bit-identical to the 2-frame one.
+- **The axis split separates recovery from invention.** x-dir goes 0.854 -> 1.011 while y-dir
+  stays at 0.866: only the axis fed by new phases gains. The single-frame deconvolution alone
+  takes y-dir from 0.588 to 0.867, and nothing ever sampled that axis vertically - that part
+  is invented, which is why it costs 0.3 dB.
+- **So FSR 4 sits 3.53 dB below a two-frame ceiling and 1.66 dB below plain lanczos on this
+  shot**, with 41 % of the truth's horizontal edge energy against lanczos's 58 %. On the
+  feather the same gap is 2.60 dB. One frame of that pipeline has not fused two phases.
+- Limits, all of which affect "can the pipeline reach it" rather than "is it in the input":
+  motion is given exactly; the back-projection has no regulariser (re-encoding the same input
+  at CRF26 collapses the 8-frame gain to +0.4 dB and detail falls with N); and `detail` and
+  the Sobel axes disagree in direction for FSR (0.596 versus x-dir 0.412), so neither alone
+  is a verdict.
+
+Operational note found on the way: `out_00060.rgba16f` holds the output for source frame
+**62** - +2 on all four shots, independent of pan speed, so it is a fixed counter offset in the
+write path. The harness reads the pts column of the manifest and was never affected; a first
+version of `phase_merge.py` indexed by filename and read 19.60 dB instead of 22.74.
+
+#### History plus the shipped motion field makes the picture worse (2026-12-02)
+
+The ceiling above assumes a stacker. The pipeline has one, so the next question is what its
+history is actually worth. Two assumptions had to be removed first:
+
+- `[Playback] UpscalingHistory` does not reach FSR. It has one effect site in the renderer, the
+  `resetHistory` argument of `m_dlss.Evaluate`; FSR takes its reset from `m_upsResetPending`
+  (real discontinuities only). Flipping the key leaves FSR's dump bit-identical.
+- The five `ffxConfigure` accumulation keys are inert here. Both extremes
+  (`fMinDisocclusionAccumulation=1`, history weight zero; `fShadingChangeScale=100`, refuse
+  history) produced bit-identical 12-frame dumps while the log confirmed each call succeeded.
+  FSR asks for no reactive resource on this path (`reactive=0`), and those keys hang off it.
+
+The only working control resets history every dispatch. It is a measurement variable, off by
+default: `DLSS5_FSR4_RESET_EVERY_FRAME=1`.
+
+| shot (input motion) | arm | psnr | band_low | band_high | detail | flicker |
+|---|---|---:|---:|---:|---:|---:|
+| `n_rock1` (0.5 px) | history | 22.73 | 40.54 | 24.45 | 0.596 | 0.331 |
+| | reset every frame | **23.59** | 44.32 | 25.20 | 0.382 | 0.308 |
+| `n_rock2` (1.0 px, same phase) | history | 23.75 | 47.71 | 24.80 | 0.739 | 0.526 |
+| | reset every frame | 23.73 | 44.44 | 25.34 | 0.382 | 0.480 |
+| `n_feather1` (0.5 px) | history | 28.53 | 44.68 | 31.08 | 0.782 | 0.348 |
+| | reset every frame | **30.85** | 50.43 | 32.60 | 0.722 | **0.127** |
+
+- **On 0.5 px the history is a net loss with the shipped flow**: +0.86 dB on granite, +2.33 dB
+  on feathers, and the gain sits almost entirely in `band_low` - where trails and drift live.
+  Flicker on the feather drops 63 % once history is off. The section after this shows that the
+  qualifier matters: with correct motion the granite reverses and history gains 0.98 dB.
+- **On 1.0 px, where every frame samples the same phase, it is worth nothing** (-0.02 dB). That
+  is the control: no new phase exists to fuse, so nothing should be gained.
+- **The two rows together reverse the expected sign.** A phase-fusing history should pay more
+  where phases differ; it pays less - it hurts. It is not failing to fuse, it is averaging two
+  differently-phased frames as if they were two noisy copies, and the misalignment becomes
+  residual.
+- **The axis split says the detail it adds is invention.** Horizontal pan feeds x only. `n_rock1`
+  gains 21.8 points of y edge energy against 7.4 of x; `n_rock2` gains 31.7 in both axes at once,
+  isotropically, with no phase to explain it; `n_feather1` actually loses x (70.6 % -> 67.3 %).
+  Compare the back-projection row, which is the real thing: x 0.854 -> 1.011, y untouched.
+- Sanity check that history is live at all: 12 bit-identical input frames produce 12 different
+  outputs, drifting monotonically to 0.0017 mean / 0.0127 p99 (about 0.4-3 8-bit levels) by the
+  twelfth. That proves history participates; the reason the five knobs did nothing is separate -
+  they hang off the reactive path, and FSR declares `reactive=0` on this path.
+
+Not a default change yet. All three shots are synthetic pans with no occlusion and no fast
+motion, and single-frame FSR still scores below `nearest` on two of them (23.59 < 23.81,
+23.73 < 23.95), above it only on the feather. Real footage needs the same table before this
+becomes a product decision.
+
+#### The motion field, not the temporal algorithm, is the weak link (2026-12-02 cont.)
+
+Correction to the paragraph above: FSR is **not** running with zero motion by default. The
+renderer has an existing switch, `DLSS5_FSR4_GUIDES` (`m_fsr4RealGuides`, on by default), that
+hands the estimator's field to FSR; the backend's zero texture is only the fallback when no
+guide is passed. None of the dumps above logged `DLSS5_FSR4_GUIDES=0`, so all of them were on
+the real-flow arm. The zero-motion reading came from looking at the fallback without looking
+at its caller.
+
+Three arms, **history on in all three**:
+
+- `ffx` - shipped FidelityFX 8x8 block matching
+- `zero` - `DLSS5_FSR4_GUIDES=0`, identity reprojection
+- `perfect` - guide off, but the fallback field cleared to the corpus's exact translation via
+  a new measurement variable `DLSS5_FSR4_CONSTANT_MOTION=0.5,0` (`1.0,0` on the 1-px shot)
+
+| shot | arm | psnr | band_high | detail | flicker |
+|---|---|---:|---:|---:|---:|
+| `n_rock1` (0.5 px) | ffx | 22.7312 | 24.45 | 0.596 | 0.331 |
+| | zero | 23.7398 | 24.89 | 0.639 | 0.255 |
+| | **perfect** | **24.5694** | 25.66 | 0.616 | 0.304 |
+| `n_rock2` (1.0 px, same phase) | ffx | 23.7538 | 24.80 | 0.739 | 0.526 |
+| | **zero** | **24.0069** | 25.35 | 0.501 | 0.389 |
+| | perfect | 23.7674 | 24.81 | 0.739 | 0.534 |
+| `n_feather1` (0.5 px) | ffx | 28.5267 | 31.08 | 0.782 | 0.348 |
+| | **zero** | **29.6767** | 31.49 | 0.800 | 0.134 |
+| | perfect | 29.0534 | 30.51 | 0.940 | 0.184 |
+
+Reading `flow_*.rg16f` explains the table: the x channel takes exactly two values, `{0, 1}`.
+On a 0.5 px/frame pan an 8x8 matcher can only pick 0 or 1 - the mean (0.49) is right, the std
+(0.50) says every block is wrong, and half the blocks reproject against the other half's
+direction. Zero motion is a *consistent* 0.5 px error, which is why it beats the binary field
+on two shots.
+
+Then the same history on/off test with the perfect field:
+
+| shot | perfect + history | perfect + single frame | history is worth |
+|---|---:|---:|---:|
+| `n_rock1` | **24.5694** | 23.5907 | **+0.98 dB** |
+| `n_rock2` | 23.7674 | 23.7340 | +0.03 dB |
+| `n_feather1` | 29.0534 | **30.8524** | **-1.80 dB** |
+
+- The granite swings 1.84 dB: history *loses* 0.86 with the binary field and *gains* 0.98 with
+  the exact one. FSR's temporal can use correct motion; the estimator is the weak link.
+- The 1-px control stays neutral (+0.03), as it should: every frame samples the same phase.
+- The feather still loses 1.80 dB even with perfect motion. The first reading called this
+  "overshoot" from `detail` 0.940 against `band_high` 30.51; the next paragraph shows why that
+  word has to be withdrawn.
+
+#### The feather's -1.80 dB is flattened lows plus invented highs (2026-12-02 cont. 2)
+
+Testing "overshoot" as a hypothesis, all five candidates fail:
+
+| candidate | reading | verdict |
+|---|---|---|
+| amplitude overshoot | high-band regression slope: history 0.522, single frame 0.501; both < 1 | both are low-pass, not over-sharpened |
+| systematic misregistration | subpixel shift search over +/-1 px: best dx is 0 for both arms | no offset |
+| exposure / tone | global `out=a*truth+b` recovers only +0.14 dB; 128-px tile-gain medians both 0.98 | not a tone curve |
+| wrong motion units | constant field 0 / 0.25 / 0.5 / 0.75 / 1.0 px: 29.68 / 28.27 / **29.05** / 28.22 / 28.67 dB | 0.5 wins among non-zero, but zero motion is better |
+| one bad frame or drift | all 12 frames read 29.05 (history) / 30.85 (single) | steady state |
+
+The loss is at a particular *spatial scale*, not in amplitude:
+
+| arm | band_low | band_mid | band_high | high energy ratio | high correlation |
+|---|---:|---:|---:|---:|---:|
+| perfect + single frame | 50.43 | 41.66 | 32.60 | 0.722 | **0.693** |
+| perfect + history | **46.28** | 41.33 | **30.51** | **0.940** | **0.555** |
+
+Energy ratio climbs to 0.940 (almost matching truth) while correlation drops from 0.693 to
+0.555: the energy is right, the structure is not. The 4.15 dB in `band_low` is the larger
+loss; low-frequency error std doubles, 0.583 -> 1.067.
+
+Writing D = history - single frame and correlating each band of D with the same band of truth:
+
+| shot | D high rms | corr(D high, truth high) | corr(D low, truth low) | history worth |
+|---|---:|---:|---:|---:|
+| `n_rock1` (random grains) | 6.658 | **+0.371** | -0.285 | **+0.98 dB** |
+| `n_feather1` (fine striations) | 5.152 | **+0.035** | **-0.531** | **-1.80 dB** |
+
+Both low-band correlations are negative - history flattens large-scale contrast, harder on
+the feather. The difference is in the highs: on granite, what history adds correlates with
+real detail (+0.371, genuine recovery); on the feather it is **+0.035, i.e. zero**. Those extra
+highs are invented interference, which the x4 difference crop shows as fine striations across
+the whole patch. The feather's high band has an x lag-1 autocorrelation of 0.64 against 0.10
+for granite: adjacent pixels are strongly related, so at 0.5 input px/frame consecutive
+samples are systematically out of phase. Averaging them as two observations of one thing
+produces beating, not phase synthesis. The IBP control with the same perfect motion reaches
+31.13 from two frames (+0.53 over one) where FSR temporal reaches 29.05 (-1.80 from 30.85):
+the 2.33 dB gap is the compositor, not the corpus or the motion.
+
+So "overshoot" is withdrawn: this is **flattened lows plus invented highs**, not excess
+amplitude. A better flow estimator cannot fix it; the history weight on fine texture needs
+to go *down*. `tools/flow-ab/diagnose_temporal.py` reproduces the tables, and the five-step
+motion scan is dumped under `runs-motionscan/`.
+
+So fix the estimator before deciding the history default: turning history off was only a win
+while the field was binary, and fine texture needs its own history policy. Both new variables
+are measurement-only and off by default; the shipped path and its cache keys are unchanged.
+
+
 
 ## Which neural settings change the image (2026-09-24, RenoDX 6.5.3)
 

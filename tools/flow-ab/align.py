@@ -177,6 +177,27 @@ def load_truth(truth_dir: str, numbers: list[int]) -> np.ndarray:
     return np.stack(frames).astype(np.float32)
 
 
+def load_clip(path: str, numbers: list[int]) -> np.ndarray:
+    """The low-resolution frames the arm was fed, by source frame number.
+
+    Needed by `score(..., "truth")`: without the input there is no way to tell an
+    original from a resample wearing the name (see
+    `output_metrics.reference_authenticity`).
+    """
+    capture = cv2.VideoCapture(path)
+    if not capture.isOpened():
+        raise SystemExit(f"cannot open clip: {path}")
+    frames = []
+    for n in numbers:
+        capture.set(cv2.CAP_PROP_POS_FRAMES, n)
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            raise SystemExit(f"{path}: cannot read frame {n}")
+        frames.append(om.srgb8_to_float(frame))
+    capture.release()
+    return np.stack(frames).astype(np.float32)
+
+
 def mse_offset_check(truth: np.ndarray, out: np.ndarray) -> tuple[int, dict]:
     """After frame-number pairing the best global shift MUST be zero. A nonzero
     result means the stamp names a different frame than the pixels (queue lag,

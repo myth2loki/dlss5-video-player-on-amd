@@ -122,9 +122,11 @@ def main() -> int:
             print(f"{shot:<10} SKIP  repeat shares only {len(paired)} contiguous frames")
             continue
         truth = align.load_truth(os.path.join(args.out, "truth", shot), paired)
+        low = align.load_clip(os.path.join(args.out, "clips", shot + ".mp4"), paired)
         rows = {}
         for label, arm_dir in (("run1", first), ("run2", second)):
-            rows[label] = om.score(truth, align.load_frames(arm_dir, paired, fps))
+            rows[label] = om.score(truth, align.load_frames(arm_dir, paired, fps),
+                                   "truth", low_res=low)
         r1, r2 = rows["run1"], rows["run2"]
         report["noise"][shot] = {"frames": len(paired), "run1": r1, "run2": r2}
         report["noise_available"] = True

@@ -484,9 +484,24 @@ bool FsrUpscaleBackend::CreateGuides(ID3D12Device* device)
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))))
         return false;
 
+    // Measurement arm: with DLSS5_FSR4_GUIDES=0 the renderer hands no guide and
+    // this backend's own field is what FSR reprojects against. Clearing it to
+    // the corpus's exact translation gives the "perfect motion" control that
+    // the 8x8 estimator cannot: that field is binary (0 or 1 px) on a 0.5 px
+    // pan, right in the mean and wrong on every block. Unset, this stays the
+    // shipped zero-motion identity reprojection.
+    float constantX = 0.0f, constantY = 0.0f;
+    wchar_t motionValue[64]{};
+    if (GetEnvironmentVariableW(L"DLSS5_FSR4_CONSTANT_MOTION", motionValue, 64) != 0) {
+        if (wchar_t* comma = wcschr(motionValue, L',')) {
+            *comma = L'\0';
+            constantX = static_cast<float>(_wtof(motionValue));
+            constantY = static_cast<float>(_wtof(comma + 1));
+        }
+    }
     ID3D12Resource* resources[3] = {m_depth.Get(), m_motion.Get(), m_exposure.Get()};
     const float clears[3][4] = {{1.0f, 1.0f, 1.0f, 1.0f},    // flat far depth
-                               {0.0f, 0.0f, 0.0f, 0.0f},     // no motion anywhere
+                               {constantX, constantY, 0.0f, 0.0f},
                                {1.0f, 1.0f, 1.0f, 1.0f}};    // unit exposure
     for (int index = 0; index < 3; ++index) {
         D3D12_RESOURCE_BARRIER barrier{};
@@ -613,7 +628,19 @@ bool FsrUpscaleBackend::Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource*
     dispatch.sharpness = 0.0f;
     dispatch.frameTimeDelta = frameTimeMs > 0.0f ? frameTimeMs : 16.6667f;
     dispatch.preExposure = 1.0f;
-    dispatch.reset = reset;
+    // Measurement-only arm: resetting the history on every dispatch scores FSR
+    // as a single-frame upscaler, which is the number the stacking ceiling has
+    // to be compared against. Read once, and only when the A/B script asks, so
+    // the shipped path keeps its history and every cached render keeps its key.
+    // The five ffxConfigure constants cannot stand in for this: FSR asks for no
+    // reactive resource here (the log line reads reactive=0), and the
+    // accumulation keys hang off that path, so forcing them changes nothing.
+    static const bool resetEveryFrame = [] {
+        wchar_t value[8]{};
+        return GetEnvironmentVariableW(L"DLSS5_FSR4_RESET_EVERY_FRAME", value, 8) != 0 &&
+               value[0] != L'\0' && value[0] != L'0';
+    }();
+    dispatch.reset = reset || resetEveryFrame;
     // A plausible camera for a depth buffer that is flat: nothing is derived
     // from it here, but the runtime's debug checking rejects an implausible one.
     dispatch.cameraNear = 0.1f;

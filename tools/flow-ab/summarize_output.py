@@ -113,6 +113,7 @@ def main() -> int:
             print(f"{shot:<10} SKIP  no common frame-number run")
             continue
         truth = align.load_truth(os.path.join(args.out, "truth", shot), numbers)
+        low = align.load_clip(os.path.join(args.out, "clips", shot + ".mp4"), numbers)
         entry: dict = {"numbers": numbers, "arms": {}}
         for arm in arms:
             try:
@@ -120,7 +121,11 @@ def main() -> int:
             except SystemExit as exc:
                 print(f"{shot:<10} {arm:<4} SKIP  {exc}")
                 continue
-            row = om.score(truth, out)
+            # Independent ground truth: the high-resolution frames the input was
+            # made from, so this psnr is a quality number, not agreement with a
+            # resampler - provided the gate accepts it, which needs the input.
+            # See output_metrics.reference_authenticity.
+            row = om.score(truth, out, "truth", low_res=low)
             entry["arms"][arm] = row
             print(f"{shot:<10} {len(numbers):>6} {arm:<4} {fmt(row['band_mid'])} "
                   f"{fmt(row['band_high'])} {fmt(row['detail'])} "

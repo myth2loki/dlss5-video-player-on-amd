@@ -33,7 +33,11 @@ case "$LABEL" in
   currlum|currlum-0)             SELECT=3 ;;
   *) echo "usage: run_resolve_edge_ab.sh <clip> <plain|edge|select|sub|zero|selzero> [-0..] [field|output|both]" >&2; exit 2 ;;
 esac
-FLOWAB_RUNS="$HERE/runs-resolve-edge/$LABEL" \
+# FLOWAB_ARM_ROOT keeps a second corpus apart from the first one's dumps: the
+# arm label is the directory name under it, so the same arm on a different clip
+# set lands in a different tree and score_runs.py never mixes the two.
+ARM_ROOT="${FLOWAB_ARM_ROOT:-$HERE/runs-resolve-edge}"
+FLOWAB_RUNS="$ARM_ROOT/$LABEL" \
 DLSS5_NVOF_RESOLVE_EDGE="$EDGE" \
 DLSS5_NVOF_RESOLVE_SELECT="$SELECT" \
 DLSS5_NVOF_ZERO_MOTION="$ZERO" \
