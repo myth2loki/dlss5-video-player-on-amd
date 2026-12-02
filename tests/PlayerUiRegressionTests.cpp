@@ -705,25 +705,6 @@ struct PlayerAppTestAccess {
         CHECK(app.m_neuralWnd != nullptr);
         if (app.m_neuralWnd) {
             const HWND dialog = app.m_neuralWnd;
-            // Inference reuse is AMD-only and lives in the shared Look column,
-            // so it is present under both runtimes. Its ladder is 0/2/3/4 and
-            // the index is one below the divisor; reading it back has to move
-            // the setting, or the worker would keep rendering the old cadence.
-            const HWND reuse = GetDlgItem(dialog, IDC_NS_NR_REUSE);
-            CHECK(reuse != nullptr);
-            if (reuse) {
-                CHECK_EQ(int(SendMessageW(reuse, CB_GETCOUNT, 0, 0)), 4);
-                app.SyncNeuralSettingControls(dialog);
-                CHECK_EQ(int(SendMessageW(reuse, CB_GETCURSEL, 0, 0)), 0);
-                SendMessageW(reuse, CB_SETCURSEL, 2, 0);
-                app.NeuralWndProc(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_NR_REUSE, CBN_SELCHANGE), 0);
-                CHECK_EQ(app.m_neuralSettings.nrReuseDivisor, 3u);
-                CHECK(CanonicalNeuralSettingsForBackend(NeuralBackend::Amd, app.m_neuralSettings)
-                          .find("nr-reuse=1/3") != std::string::npos);
-                SendMessageW(reuse, CB_SETCURSEL, 0, 0);
-                app.NeuralWndProc(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_NR_REUSE, CBN_SELCHANGE), 0);
-                CHECK_EQ(app.m_neuralSettings.nrReuseDivisor, 0u);
-            }
             CHECK_EQ(int(SendMessageW(GetDlgItem(dialog, IDC_NS_PASSES), CB_GETCOUNT, 0, 0)), 4);
             // The saved count sits AT its index on this ladder, one above the
             // NVIDIA one's: 3 passes is the third rung, not the second.

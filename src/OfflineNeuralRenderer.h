@@ -220,11 +220,6 @@ struct NeuralRenderRequest {
     // means nothing at source size, where no stretch runs, and is forwarded
     // only because the capture is made in the helper.
     float upscaleSharpness{0.6f};
-    // AMD NR inference reuse, from the Neural settings panel. 0 is off;
-    // 2/3/4 mean one of every N frames carries the previous evaluation's
-    // residual instead of running the network. A request-only value: the
-    // worker's evaluator owns the textures and the scheduler. NVIDIA ignores it.
-    uint32_t amdNrReuseDivisor{0};
 };
 
 struct NeuralRenderProgress {

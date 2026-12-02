@@ -7,8 +7,6 @@
 #include "AmdUpscaleShader.h"
 #include "GuideFiles.h"
 #include "Log.h"
-#include "NeuralSettings.h"
-#include "NrReuseShader.h"
 #include "TemporalStabilityShader.h"
 
 #include <algorithm>
@@ -104,12 +102,7 @@ constexpr UINT kSrvDecode = 0;
 constexpr UINT kSrvEncodeBase = 1;          // + the history slot being encoded
 constexpr UINT kSrvAccumulateBase = 3;      // + the history slot being read * 5
 constexpr UINT kAccumulateTableSize = 5;    // t0..t4, the pass's whole binding
-// NR inference reuse uses the same five-SRV table shape on its own five
-// descriptors. It is allocated even when the switch is off: the heap is built
-// once per bring-up, and a descriptor is cheaper than a second heap to reason
-// about when two passes must never alias each other's slots.
-constexpr UINT kSrvNrReuseBase = 3 + 2 * kAccumulateTableSize;
-constexpr UINT kSrvCount = kSrvNrReuseBase + kAccumulateTableSize;
+constexpr UINT kSrvCount = 3 + 2 * kAccumulateTableSize;
 
 constexpr UINT kRtvStabilised = 0;
 constexpr UINT kRtvHistoryBase = 1;         // + the history slot being written
@@ -933,7 +926,7 @@ bool AmdLmxxfEvaluator::CreateAccumulationMotion()
     accumulateMotionUvY_ = 0.0f;
     // A pass that does not run has no field to read, and 43 KB is not worth
     // allocating to prove it.
-    if (config_.stability == TemporalStability::Off && config_.reuseDivisor == 0) return true;
+    if (config_.stability == TemporalStability::Off) return true;
     if (!motionW_ || !motionH_)
         return Refuse("the accumulation's motion field was asked for at a guide extent of zero");
 
@@ -2536,9 +2529,7 @@ bool AmdLmxxfEvaluator::RecordUpscale(ID3D12GraphicsCommandList* list, ID3D12Res
 
 bool AmdLmxxfEvaluator::CreateTemporalResources()
 {
-    // Reuse needs the same frame-sized targets, motion copy and descriptor heap
-    // as the accumulation, even when the accumulation rung itself is Off.
-    if (config_.stability == TemporalStability::Off && config_.reuseDivisor == 0) return true;
+    if (config_.stability == TemporalStability::Off) return true;
 
     D3D12_HEAP_PROPERTIES defaultHeap{};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -2590,19 +2581,6 @@ bool AmdLmxxfEvaluator::CreateTemporalResources()
                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, stabilised_,
                  tenBitCapture_ ? L"AMD_Temporal_Stabilised16" : L"AMD_Temporal_Stabilised"))
         return false;
-    if (config_.reuseDivisor >= 2) {
-        if (!texture(DXGI_FORMAT_B8G8R8A8_UNORM, width_, height_, D3D12_RESOURCE_FLAG_NONE,
-                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, reuseSourcePrev_,
-                     L"AMD_NrReuse_SourceKey"))
-            return false;
-        if (!texture(DXGI_FORMAT_B8G8R8A8_UNORM, width_, height_, D3D12_RESOURCE_FLAG_NONE,
-                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, reuseNeuralPrev_,
-                     L"AMD_NrReuse_NeuralKey"))
-            return false;
-        reuseSourceState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        reuseNeuralState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        reuseKeyValid_ = false;
-    }
     if (!texture(DXGI_FORMAT_R16G16_FLOAT, 1, 1, D3D12_RESOURCE_FLAG_NONE,
                  D3D12_RESOURCE_STATE_COPY_DEST, zeroMotion_, L"AMD_Temporal_ZeroMotion"))
         return false;
@@ -2727,16 +2705,6 @@ bool AmdLmxxfEvaluator::CreateTemporalResources()
     // Until then it points at a real texture, because a bound table of null
     // descriptors is what a debug layer calls a bug and a frame is what fixes.
     makeView(sourceSlot_[0].Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kSrvDecode);
-    // The reuse table: t0 is rewritten per frame to this frame's source, t2 is
-    // rewritten to whichever motion field the frame actually carries (the same
-    // owner rule the accumulation uses), and t1/t3 are the key textures.
-    if (config_.reuseDivisor >= 2) {
-        makeView(sourceSlot_[0].Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kSrvNrReuseBase + 0);
-        makeView(reuseSourcePrev_.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kSrvNrReuseBase + 1);
-        makeView(zeroMotion_.Get(), DXGI_FORMAT_R16G16_FLOAT, kSrvNrReuseBase + 2);
-        makeView(reuseNeuralPrev_.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kSrvNrReuseBase + 3);
-        makeView(reuseNeuralPrev_.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, kSrvNrReuseBase + 4);
-    }
 
     if (!CreateTemporalPipeline()) return false;
     // Last, because the capture's pipelines are built on the conversion's root
@@ -2913,25 +2881,6 @@ bool AmdLmxxfEvaluator::CreateTemporalPipeline()
     pso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (FAILED(device_->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(psoAccumulate_.GetAddressOf()))))
         return Refuse("CreateGraphicsPipelineState for the accumulation pass failed");
-
-    if (config_.reuseDivisor >= 2) {
-        Microsoft::WRL::ComPtr<ID3DBlob> reusePs;
-        if (!compile(kNrReuseHlsl, sizeof(kNrReuseHlsl) - 1, "PSNrReuse", reusePs))
-            return false;
-        pso.pRootSignature = accumulationRootSig_.Get();
-        pso.VS = {accumulateVs->GetBufferPointer(), accumulateVs->GetBufferSize()};
-        pso.PS = {reusePs->GetBufferPointer(), reusePs->GetBufferSize()};
-        pso.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
-        if (FAILED(device_->CreateGraphicsPipelineState(&pso,
-                                                        IID_PPV_ARGS(psoNrReuse_.GetAddressOf()))))
-            return Refuse("CreateGraphicsPipelineState for the NR reuse pass failed");
-        if (tenBitCapture_) {
-            pso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            if (FAILED(device_->CreateGraphicsPipelineState(
-                    &pso, IID_PPV_ARGS(psoNrReuse16_.GetAddressOf()))))
-                return Refuse("CreateGraphicsPipelineState for the 16-bit NR reuse pass failed");
-        }
-    }
     return true;
 }
 
@@ -3202,13 +3151,6 @@ bool AmdLmxxfEvaluator::RecordAccumulationMotion(ID3D12GraphicsCommandList* list
             target, &view,
             OffsetHandle(srvBase, accumulationSrvDescriptorSize_,
                          kSrvAccumulateBase + read * kAccumulateTableSize + 2));
-    // The reuse pass samples the same field at its own table slot. Both tables
-    // must name the same texture: a stale zero descriptor here would silently
-    // turn every reused frame into a same-position copy.
-    if (config_.reuseDivisor >= 2)
-        device_->CreateShaderResourceView(
-            target, &view,
-            OffsetHandle(srvBase, accumulationSrvDescriptorSize_, kSrvNrReuseBase + 2));
     return true;
 }
 
@@ -3645,15 +3587,6 @@ bool AmdLmxxfEvaluator::SubmitFrameLease(const std::vector<uint8_t>& bgra, bool 
         return abandon("the produced frame could not be read",
                        static_cast<int32_t>(LMXXF_NR_FAILED));
     }
-    // A fully evaluated frame becomes the key for the next reused one. The
-    // pointer is the runtime's, and both branches above put it back in the
-    // state the runtime expects before this copy is recorded.
-    if (config_.reuseDivisor >= 2) {
-        auto* keyProduced = static_cast<ID3D12Resource*>(session_->Job().private_output);
-        if (!keyProduced || !RecordNrReuseKey(consumerList_.Get(), keyProduced))
-            return abandon("the NR reuse key could not be recorded",
-                           static_cast<int32_t>(LMXXF_NR_FAILED));
-    }
     if (FAILED(consumerList_->Close()))
         return Fail(NeuralRenderFailure::Neural, "the consumer list would not close");
 
@@ -3905,14 +3838,6 @@ bool AmdLmxxfEvaluator::SubmitFrame(const std::vector<uint8_t>& bgra, bool reset
             return false;
         }
     }
-    if (config_.reuseDivisor >= 2) {
-        auto* keyProduced = static_cast<ID3D12Resource*>(session.Job().private_output);
-        if (!keyProduced || !RecordNrReuseKey(list_.Get(), keyProduced)) {
-            (void)session.Cancel();
-            (void)list_->Close();
-            return false;
-        }
-    }
     if (FAILED(list_->Close()))
         return Fail(NeuralRenderFailure::Neural, "the consumer list would not close");
     {
@@ -3945,137 +3870,6 @@ bool AmdLmxxfEvaluator::SubmitFrame(const std::vector<uint8_t>& bgra, bool reset
     return true;
 }
 
-bool AmdLmxxfEvaluator::RecordNrReuseKey(ID3D12GraphicsCommandList* list,
-                                         ID3D12Resource* produced)
-{
-    if (config_.reuseDivisor < 2 || !reuseSourcePrev_ || !reuseNeuralPrev_ || !produced)
-        return false;
-    // Both copies are of frame-sized 8-bit BGRA textures: `color_` is the
-    // source after any NV12 conversion, and private_output is what the runtime
-    // actually rendered. Neither pointer moves for the life of the session.
-    Transition(list, color_.Get(), kColorState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    Transition(list, reuseSourcePrev_.Get(), reuseSourceState_, D3D12_RESOURCE_STATE_COPY_DEST);
-    list->CopyResource(reuseSourcePrev_.Get(), color_.Get());
-    Transition(list, reuseSourcePrev_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, reuseSourceState_);
-    Transition(list, color_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kColorState);
-
-    Transition(list, produced, kPrivateOutputState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    Transition(list, reuseNeuralPrev_.Get(), reuseNeuralState_, D3D12_RESOURCE_STATE_COPY_DEST);
-    list->CopyResource(reuseNeuralPrev_.Get(), produced);
-    Transition(list, reuseNeuralPrev_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, reuseNeuralState_);
-    Transition(list, produced, D3D12_RESOURCE_STATE_COPY_SOURCE, kPrivateOutputState);
-    reuseKeyValid_ = true;
-    return true;
-}
-
-bool AmdLmxxfEvaluator::RecordNrReuse(ID3D12GraphicsCommandList* list, const GuideFrame* guides)
-{
-    if (!reuseKeyValid_ || !accumulationSrvHeap_ || !psoNrReuse_)
-        return Fail(NeuralRenderFailure::Neural,
-                    "NR inference reuse was asked for before a key frame was recorded");
-    (void)guides; // The field itself was uploaded to motion_ by SubmitReusedFrame.
-    if (!RecordAccumulationMotion(list)) return false;
-
-    // t0 is the one descriptor that changes every frame: the current source is
-    // the persistent colour texture the upload just wrote. t1/t3 name the key
-    // frame, t2 the field the motion copy just selected, t4 a valid spare.
-    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    view.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    view.Texture2D.MipLevels = 1;
-    device_->CreateShaderResourceView(
-        color_.Get(), &view,
-        OffsetHandle(accumulationSrvHeap_->GetCPUDescriptorHandleForHeapStart(),
-                     accumulationSrvDescriptorSize_, kSrvNrReuseBase));
-
-    ID3D12DescriptorHeap* heaps[] = {accumulationSrvHeap_.Get()};
-    list->SetDescriptorHeaps(1, heaps);
-    const D3D12_GPU_DESCRIPTOR_HANDLE srvBase =
-        accumulationSrvHeap_->GetGPUDescriptorHandleForHeapStart();
-    const D3D12_CPU_DESCRIPTOR_HANDLE rtvBase =
-        accumulationRtvHeap_->GetCPUDescriptorHandleForHeapStart();
-    const UINT rtvSize = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(width_),
-                                  static_cast<float>(height_), 0.0f, 1.0f};
-    const D3D12_RECT scissor{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
-    list->RSSetViewports(1, &viewport);
-    list->RSSetScissorRects(1, &scissor);
-    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    list->SetGraphicsRootSignature(accumulationRootSig_.Get());
-
-    // TrustLow/TrustHigh are in the sRGB-encoded codes the capture stores.
-    // 0.03..0.09 is the measured window where a 3x3 source mismatch stops
-    // being "the same surface reprojected" and starts being a different one.
-    float constants[8] = {
-        accumulateMotionUvX_, accumulateMotionUvY_, 1.0f,
-        0.03f, 0.09f,
-        width_ ? 1.0f / static_cast<float>(width_) : 0.0f,
-        height_ ? 1.0f / static_cast<float>(height_) : 0.0f,
-        0.0f};
-    list->SetGraphicsRoot32BitConstants(1, 8, constants, 0);
-    list->SetGraphicsRootDescriptorTable(
-        0, OffsetHandle(srvBase, accumulationSrvDescriptorSize_, kSrvNrReuseBase));
-
-    Transition(list, stabilised_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_RENDER_TARGET);
-    const D3D12_CPU_DESCRIPTOR_HANDLE reuseRtv = OffsetHandle(rtvBase, rtvSize, kRtvStabilised);
-    list->OMSetRenderTargets(1, &reuseRtv, FALSE, nullptr);
-    list->SetPipelineState(tenBitCapture_ ? psoNrReuse16_.Get() : psoNrReuse_.Get());
-    list->DrawInstanced(3, 1, 0, 0);
-    Transition(list, stabilised_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
-               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-
-    if (Upscaling()) {
-        if (!RecordUpscale(list, stabilised_.Get())) return false;
-    } else if (tenBitCapture_) {
-        RecordP010Capture(list, kSrvCaptureFrame);
-    } else {
-        Transition(list, stabilised_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_COPY_SOURCE);
-        CopyTextureToReadback(list, stabilised_.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
-        Transition(list, stabilised_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    }
-    if (!Upscaling()) lastOutput_ = stabilised_.Get();
-    lastOutputWasPrivate_ = false;
-    return true;
-}
-
-bool AmdLmxxfEvaluator::SubmitReusedFrame(const std::vector<uint8_t>& bgra,
-                                          const FrameIdentity& id, const GuideFrame* guides,
-                                          std::vector<uint8_t>& out)
-{
-    if (!Ready()) return Fail(NeuralRenderFailure::Neural, "Submit before a successful Initialize");
-    if (FAILED(allocator_->Reset()) || FAILED(list_->Reset(allocator_.Get(), nullptr)))
-        return Fail(NeuralRenderFailure::Neural, "the reuse command list would not reset");
-    if (!EnsureGuideGeometry(guides)) return Fail(NeuralRenderFailure::Neural, lastError_);
-    if (!UploadGuides(list_.Get(), id.frameNumber, guides)) return false;
-    // No sourceSlot copy: the accumulation's history slots are untouched by a
-    // frame that never reaches the runtime. The reuse shader reads `color_`.
-    if (!UploadColor(bgra, -1))
-        return Fail(NeuralRenderFailure::Neural, "the reused frame could not be uploaded");
-    if (!RecordNrReuse(list_.Get(), guides)) return false;
-    if (FAILED(list_->Close()))
-        return Fail(NeuralRenderFailure::Neural, "the reuse command list would not close");
-    ID3D12CommandList* lists[] = {list_.Get()};
-    queue_->ExecuteCommandLists(1, lists);
-    if (!WaitForGpu()) return false;
-    if (!ReadBackProduced(out)) return false;
-
-    // These two counters are the number of frames this evaluator produced, not
-    // the number of network calls: a reused frame is still a complete neural
-    // output, but the runtime was deliberately not called for it. The separate
-    // NrReusedFrames() accessor says how many were synthesized.
-    ++evaluations_;
-    ++neuralEvaluations_;
-    ++nrReusedFrames_;
-    lastNeuralGpuMs_ = 0.0;
-    lastFailure_ = NeuralRenderFailure::None;
-    lastError_.clear();
-    return true;
-}
-
 bool AmdLmxxfEvaluator::Submit(const OfflineDecodedFrame& frame, const FrameIdentity& id,
                                bool capture, OfflineEvaluation& out)
 {
@@ -4095,36 +3889,14 @@ bool AmdLmxxfEvaluator::Submit(const OfflineDecodedFrame& frame, const FrameIden
 
     const auto started = std::chrono::steady_clock::now();
     std::vector<uint8_t> produced;
-    // A cut or a seek invalidates the key: the residual belongs to the shot
-    // that was evaluated, not to whatever follows the discontinuity.
-    const bool cut = id.reset != HistoryReset::None ||
-                     (frame.guides && frame.guides->sceneCut != SceneCutStrength::None);
-    if (cut) {
-        reuseKeyValid_ = false;
-        reuseFrameIndex_ = 0;
-    }
-    const uint32_t divisor = config_.reuseDivisor;
-    const bool canReuse = divisor >= 2 && leases_ && reuseKeyValid_ && frame.guides &&
-                          frame.guides->hasHistory && frame.guides->motionVectors &&
-                          controls_.motionVectors && !cut;
-    // One of every N frames is reused, and never two in a row: with the key
-    // frame always the previous evaluation, a wrong vector can affect one
-    // output frame instead of a growing chain.
-    const bool reuseNow = canReuse && (reuseFrameIndex_ % divisor == divisor - 1);
-    ++reuseFrameIndex_;
     // The source's own frame number, which is what names this frame's guide
     // files. The evaluator's internal frameIndex_ is a submission counter and
     // deliberately not used for that: a renderer that evaluates the same source
     // frame twice - a preroll, a retry, a repeat - has to be handed the same
     // guides both times, and a counter would drift away from the decoder.
-    const bool ok = reuseNow
-                        ? SubmitReusedFrame(frame.bgra, id, frame.guides, produced)
-                        : SubmitFrame(frame.bgra, id.reset != HistoryReset::None, id.frameNumber,
-                                      frame.guides, produced);
-    if (!ok) return false;
-    if (reuseNow && nrReusedFrames_ % 120 == 1)
-        Log("NR inference reuse active after frame " + std::to_string(id.frameNumber) +
-            ": one of every " + std::to_string(divisor) + " frames carries the previous residual");
+    if (!SubmitFrame(frame.bgra, id.reset != HistoryReset::None, id.frameNumber, frame.guides,
+                     produced))
+        return false;
     lastSubmitMs_ =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 
@@ -4177,23 +3949,9 @@ void AmdLmxxfEvaluator::ResetTemporal()
     // history left standing here would be blended into a shot it does not
     // belong to.
     accumulationHistory_ = {};
-    // A reset means the next frame is not the successor of the key frame, so
-    // carrying its residual would put the old shot's change on the new one.
-    reuseKeyValid_ = false;
-    reuseFrameIndex_ = 0;
     if (!session_.has_value()) return;
     if (!session_->ResetHistory())
         lastError_ = "ResetHistory: " + session_->LastError();
-}
-
-void AmdLmxxfEvaluator::ResetNrReuseForJob() noexcept
-{
-    // Kept separate from ResetTemporal: a retained evaluator has no reason to
-    // reset its runtime history between jobs, but the residual key is a host
-    // fact and cannot cross a job boundary.
-    reuseKeyValid_ = false;
-    reuseFrameIndex_ = 0;
-    nrReusedFrames_ = 0;
 }
 
 NeuralRenderFailure AmdLmxxfEvaluator::LastFailure() const { return lastFailure_; }

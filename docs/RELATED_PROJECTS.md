@@ -111,11 +111,3 @@ related project is committed here.
 
 Source licenses apply independently. The DLSS5-Feeder MIT notice used by this
 project is retained under `THIRD_PARTY_LICENSES/`.
-
-## Veyra NR inference reuse (adapted, not copied)
-
-Veyra-NRVideo's `docs/NR_INFERENCE_REUSE_2026-11-07.md` measured an NGX-only
-scheme that carries the previous evaluation's residual instead of its picture.
-This project implements its own AMD-only version: see
-`docs/NR-INFERENCE-REUSE-zh.md`. Only the mechanism was adapted; no Veyra code
-(GPL-3.0) was copied, and its AMD backend's unverified claims were not adopted.

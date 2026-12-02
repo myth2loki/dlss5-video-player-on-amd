@@ -1,5 +1,4 @@
 #include "NeuralWorker.h"
-#include "NeuralSettings.h"
 #include "AmdLmxxfPolicy.h"
 #include "AmdLmxxfRuntime.h"
 #include "NarrowText.h"
@@ -1459,13 +1458,6 @@ std::vector<std::wstring> neural_worker_detail::BuildWorkerArguments(
             arguments.emplace_back(L"--amd-style");
             arguments.emplace_back(std::to_wstring(request.amdStyle));
         }
-        // The reuse cadence is the worker's own scheduler, not a runtime key:
-        // absent means Off, which is every job before this switch existed.
-        const uint32_t reuse = NormalizeNrReuseDivisor(request.amdNrReuseDivisor);
-        if (reuse != 0) {
-            arguments.emplace_back(L"--amd-nr-reuse");
-            arguments.emplace_back(std::to_wstring(reuse));
-        }
         // Which of the two runtimes in the pack the job drives. Absent means the
         // default runtime, so the parameter is written only for the other one:
         // a job that names no runtime keeps the command line it had before the
@@ -1626,7 +1618,7 @@ std::optional<neural_worker_detail::WorkerArguments> neural_worker_detail::Parse
                CaptureDither, CacheQuality, Deband, SuppliedExposure, EncoderPathKey, NeuralBackendKey,
                AmdRuntimeDirectoryKey, AmdPassesKey, AmdSmallModelKey, AmdSkinProtectKey, AmdPredictKey,
                AmdLaterPassSkipKey,
-               AmdStyleKey, AmdNrReuseKey,
+               AmdStyleKey,
     UpscaleSharpnessKey, AmdNrRuntimeKey, AmdMochizukiKey, KeyCount };
     constexpr std::array<std::wstring_view, KeyCount> names{
         L"--metadata-handle", L"--source", L"--staging", L"--width", L"--height", L"--fps", L"--duration-100ns",
@@ -1681,9 +1673,6 @@ std::optional<neural_worker_detail::WorkerArguments> neural_worker_detail::Parse
         // the pass count: 1 is what an absent value means, so an older helper
         // and a newer player still agree on every job that never moved it.
         L"--amd-style",
-        // The reuse cadence, sent only when on: absent is Off, and an older
-        // helper with no such key renders every frame as it always did.
-        L"--amd-nr-reuse",
         // The capture's CAS strength, forwarded whenever the caller named it.
         L"--upscale-sharpness",
         // Which runtime in the pack (lmxxf or mochizuki), sent only off the
@@ -1857,15 +1846,6 @@ std::optional<neural_worker_detail::WorkerArguments> neural_worker_detail::Parse
         if (!ParseUnsigned(*values[AmdStyleKey], style) ||
             style >= amd_lmxxf::kAmdStyleCount) return std::nullopt;
         request.amdStyle = static_cast<uint32_t>(style);
-    }
-    if (values[AmdNrReuseKey]) {
-        uint64_t reuse = 0;
-        if (!ParseUnsigned(*values[AmdNrReuseKey], reuse) || reuse > UINT32_MAX) return std::nullopt;
-        // 1 would mean "reuse every frame" and a stale residual chain. The
-        // handshake refuses it rather than normalising a malformed request.
-        const uint32_t divisor = NormalizeNrReuseDivisor(static_cast<uint32_t>(reuse));
-        if (divisor != reuse) return std::nullopt;
-        request.amdNrReuseDivisor = divisor;
     }
     if (values[AmdNrRuntimeKey]) {
         const std::string name = narrow_text::StrictAscii(*values[AmdNrRuntimeKey])

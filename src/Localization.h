@@ -525,8 +525,6 @@ private:
             {L"neural.settings.temporal_mode", L"Temporal mode"}, {L"neural.tip.temporal_mode", L"AMD backend, and only at one pass with the Original model: every active mode requires DLSS5_MULTI_PASS=1, so the Small rung and the stacked rungs suspend it.\n\nOff is the network's own output, Fast history TheAutomatic's approximation, and the low-frequency modes smooth the residual that changes slowly.\n\nRead once when the network is built: a change reaches the next render; a session already running needs a restart."},
             {L"neural.settings.group_guides", L"Guides sent to the model"},
             {L"neural.settings.group_temporal", L"Across frames"},
-            {L"neural.settings.nr_reuse", L"NR inference reuse"},
-            {L"neural.tip.nr_reuse", L"AMD backend only. Off runs the network on every frame. 1/2, 1/3 or 1/4 carries the previous frame's NR change onto this one instead, moved along the video's own motion - the current frame's own detail is never replaced. Needs Motion vectors.\n\nA change re-renders and gets its own cache entry: a reused frame is a different picture from a fresh evaluation. Measured on the reference pipeline, four layers at 4K60 fell from 16.24 to 8.36 ms per frame; the budget gain is on average frame time, not on the inference frame's own cost."},
             {L"neural.settings.scene_cuts", L"Scene cuts"},
             {L"neural.scene_cuts.default", L"Default (recommended)"}, {L"neural.scene_cuts.more", L"More sensitive"},
             {L"neural.scene_cuts.less", L"Less sensitive"}, {L"neural.scene_cuts.off", L"Off"},
