@@ -31,6 +31,9 @@ Render request
 Original + validated neural cache -> synchronized decoded frame pairs
   |
   +-> chosen view -> optional playback SR -> image adjustments -> D3D12 display
+  |     |
+  |     +-> cast: present rung -> 4-slot capture ring -> H.264/AAC -> HLS
+  |           -> CastHttpServer -> DLNA DMR on the TV
   |
   +-> cached neural frames -> PNG/JPEG/GIF or MP4/MKV export
   |
@@ -679,6 +682,91 @@ reason, the capture readback - are reachable through one nullable
 `D3D12RendererTestHooks` pointer, null in every production renderer, so the
 class has the same size in every translation unit and each site falls through
 to the real call.
+
+### Live frame generation and its cadence clock
+
+Playback frame generation (`Ctrl+Alt+G`, the **Interpolate** pill) is a different
+consumer from the offline conversion described later: FidelityFX frame generation
+runs on the presenting renderer and a generated midpoint is presented between two
+source frames, at 2x the source rate, off by default. It shares one upscaler tier
+with the source half - there is no separate tier for generated frames, so the two
+halves of a pair cannot drift apart in sharpness - and the generated pixel is
+clamped into the brightness envelope of its two neighbours.
+
+Both halves of a pair wait for their own slot on **one** clock. The next pair's
+generated slot is the previous pair's source slot plus half an interval, and both
+halves are derived from that one point, so render-time jitter lands in the lead-in
+before a pair and never between its halves. Deriving the generated half from the
+source frame's arrival plus the measured interval instead - the earlier shape -
+let a slow tick push the midpoint late and the next pair long, which is the
+interpolation that seems to arrive unevenly rather than at a doubled rate. Only
+the generated Present is queued by the tick (its draw is already on the queue);
+the source draw is recorded when that Present rotates the swapchain, because DXGI
+only promises the current backbuffer is writable. The wait for a slot lives in
+the message loop and pumps messages rather than blocking a tick: a `Sleep` there
+stalled the hover repaint and dropped frames while the pointer moved.
+
+## Casting (DLNA)
+
+The toolbar's cast button streams what the viewer sees to a DLNA renderer on the
+LAN. The design record, the traps paid for and the device-side verification are
+in `docs/CAST-DLNA-zh.md` (Chinese); this is the shape of the path.
+
+**What is cast is the present rung, not the neural output.** The capture ring has
+two sources (`CaptureSource`): `NeuralOutput` is descriptor 1 and only when the
+last frame actually used DLSS, which is what cache and export need;
+`PresentOutput` is the frame the viewer is looking at - `UpscaleSRV`
+(`m_upscaleSharp`, output rung) on the AMD path where present samples the
+upscale, descriptor 1 where DLSS really served, descriptor 4 (`m_dlssColor`) when
+neither did. Both are FP16 at the output size and land in the same BGRA8 cache
+target through the present shader; no present state changes.
+
+The ring is enqueued on every rendered frame whether or not a cast is running,
+and parks itself at four pending slots, so the only idle cost is roughly 40 MiB
+of resident readback. While casting, `main.cpp` drains the oldest slot and hands
+it to `cast_session::Session::SubmitFrame`. `Start` records
+`LastRenderedFrameNumber` as a drain base and the session drops any captured
+frame below it, so backlog from before the cast never reaches the TV. The
+encoder's frame size comes from `OutputW/OutputH`, not a constant: with
+upscaling on, the captured rung is larger than the source and a mismatched
+`-video_size` makes ffmpeg read the pipe at the wrong stride.
+
+`CastEncoder` is an ffmpeg child in a kill-on-close job: raw BGRA on `pipe:0`,
+`h264_amf -quality speed` or `libx264 -preset ultrafast -tune zerolatency` at
+8 Mbps (AMF is probed before the first spawn), audio decoded on an independent
+branch seeking to the player position, and `-f hls -hls_time 2 -hls_list_size 12
+-hls_flags delete_segments` into `%TEMP%\dlss5-cast-hls`. The input `-framerate`
+must be the source rate rather than a fixed 30: rawvideo has no wall clock, one
+frame in is one frame out, so a 23.976 fps source fed at 30 advances the HLS
+timeline at 0.8x and the TV drains its 24 s window every couple of minutes. The
+push path is non-blocking and drops on backpressure - a cast that skips a frame
+is better than a render thread that waits.
+
+`CastHttpServer` serves that single directory and only two name shapes,
+`live.m3u8` and `seg-<digits>.ts`; there is no general path resolver, so there is
+no traversal surface to test. Two details decide whether the TV plays at all:
+the playlist needs `application/vnd.apple.mpegurl` and the segments `video/mp2t`
+(everything served as `application/octet-stream` gets 200s and "content not
+playable"), and the DMR's first GET arrives the instant `SetAVTransportURI`
+returns, so `ServeOne` holds that request until `HlsReady` sees a playlist plus a
+non-empty segment rather than starting the cast only after the first segment
+exists - `Start` runs on the UI thread and waiting there starves the render loop
+that feeds the encoder.
+
+The control plane is SSDP discovery plus UPnP AVTransport, and its rules are
+pure functions in `CastDevicePolicy.h`: identity is the UDN (an IP moves, and one
+Sony TV exposes two identically named DMRs), a 501 SOAP fault from
+`GetTransportInfo` proves the endpoint is alive rather than offline, and only a
+device declaring `AVTransport:1` is a DMR - the sibling DIAL endpoint is labelled
+as such instead of being reported as a broken renderer. Probing never issues a
+state-changing action; `SetAVTransportURI` is the only real castability test.
+
+While paused the render loop stops, so rawvideo would starve; the session
+re-feeds the cached last frame at the encoder rate from its own thread, which
+keeps the playlist advancing and the TV in PLAYING without touching the player's
+own pause state. A source change stops the session and restores local audio while
+remembering the device; stopping is idempotent and joins every owned thread and
+child. There is no automatic reconnect - a failed cast reports and stops.
 
 ## Offline neural job and cache
 

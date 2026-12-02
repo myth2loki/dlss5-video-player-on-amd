@@ -1081,6 +1081,47 @@ still line up with no retime; a source that had audio and came back silent is
 reported as a failure rather than opened. **DLSS > Convert & export > Save
 converted video** then writes a copy wherever you want one.
 
+## Cast to a TV over DLNA
+
+The cast button in the toolbar streams what you are watching to a DLNA renderer
+on the same network - a Sony Android TV, for instance. Click it, pick the TV from
+the menu, and the picture appears there a few seconds later. Click it again (or
+choose **Stop casting** at the top of the menu) to go back to the window. There is
+no keyboard shortcut and no File menu entry; the button is the way in.
+
+What the TV receives is the picture you see, at the size you see it: with
+upscaling on, the upscaled rung is encoded rather than the source, and the neural
+look and frame generation are in it too. The status line reads
+`Cast · <TV> · 1920×1080 · h264_amf` while a cast runs. Local sound is muted for
+the duration, because the TV plays the film's own audio track from the player's
+current position - that branch is decoded separately from the local output, so a
+passthrough receiver setting does not affect what the TV hears.
+
+The menu lists what discovery actually found, with a label where there is a
+caveat: `DIAL · not a DMR` is a device that answers but cannot take the stream,
+`offline` did not answer, and `idle · reachable` is a renderer that is awake but
+has nothing playing. **Rescan devices** re-runs discovery; a scan takes a few
+seconds and the menu opens immediately with whatever it knew before.
+
+Behaviour worth knowing:
+
+- **Pause keeps the stream alive.** The last frame is re-sent to the encoder
+  while the player is paused, so the TV stays in playback instead of dropping the
+  stream, and resume picks up normally.
+- **Seeking is not re-anchored.** The stream keeps its own timeline, so seeking
+  during a cast is not reflected on the TV. Stop the cast and start it again to
+  continue from the new position.
+- **A failure stops the cast and says why** (an encoder that could not start, a
+  TV that refused the URL, an unreachable device). There is no automatic
+  reconnect; start it again.
+- **Changing the file stops the cast** but remembers the TV, so the menu opens
+  with it selected next time.
+
+Expect the delay of a live HLS stream - roughly 6-10 seconds behind the player -
+and note the fixed cost of the path: 8 Mbps H.264 at the output size, no HDR, and
+plain HTTP on the local network with no authentication. Any device on that
+network can pull the stream while it runs. This is a Windows/D3D12 feature.
+
 ## Export with the DLSS stages combined
 
 **DLSS > Convert & export > Export with DLSS stages** (`Ctrl+S`) writes one file

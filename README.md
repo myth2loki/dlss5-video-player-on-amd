@@ -396,7 +396,11 @@ learned, temporal upscaler and needs the FidelityFX upscaler DLL; without it
 EASU serves every frame, and without that, Catmull-Rom. The output height is
 **Upscaling output** — 1080p, 1440p, 2160p, or Auto for the largest your monitor
 shows — and the upscale happens after the model, on the frame it returned: a
-1280x720 source still renders at 1280x720 and is then presented at 2560x1440. In
+1280x720 source still renders at 1280x720 and is then presented at 2560x1440.
+The fit into that box is capped at **3.0x**, the largest ratio FSR defines: a
+640x416 source asked for the 1440 box fits to 1920x1248 rather than 2214x1440,
+because past 3.0x FSR 4 refuses the frame and the cap is what keeps every tier
+available at once. In
 an export, the Super Resolution stage writes with the same stretch-and-sharpen
 that is the playback chain's last resort, Catmull-Rom then CAS; FSR 4 is the
 playback present, not the export's writer.
@@ -663,6 +667,10 @@ that does.
   places ([details](#upscaling-and-frame-generation)).
 - **Plays like a player.** AC-3, E-AC-3 and DTS passthrough to a receiver, and
   Windows media controls with taskbar thumbnail buttons.
+- **Sends the picture to the TV.** The toolbar's cast button finds DLNA
+  renderers on the LAN and streams what you see - upscaling, neural look and
+  frame generation included - as a live HLS feed the TV plays on its own, with
+  its own audio track. See [Cast to a TV](docs/USAGE.md#cast-to-a-tv-over-dlna).
 - **Speaks the film's language.** A film that carries no subtitle track is
   transcribed from its own audio and translated, and both lines are drawn over
   the render. See [Subtitles](#subtitles-listen-to-the-film-then-translate-it).
@@ -843,6 +851,20 @@ of it in the last two weeks. None of it is in a numbered upstream release.
   2110 → 33), and a boundary with no warmed file defers its open to the worker
   instead of spawning a decoder on the thread that presents.
 
+**After 0.30.0** (2026-11-22). One feature landed outside a version bump:
+
+- **The picture goes to the TV.** A cast button in the toolbar finds DLNA
+  renderers over SSDP, captures the present rung (the FSR-upscaled frame on this
+  backend, not the source), encodes it with `h264_amf` and streams HLS from a
+  built-in HTTP server to the TV's own AVTransport renderer. The TV plays its own
+  audio and the local endpoint is muted; pausing re-feeds the last frame so the
+  stream never breaks. Four failure modes paid for in full before it shipped:
+  the capture ring that only existed if `Initialize`'s tenth argument said so,
+  the playlist GET that arrived before the first segment, the octet-stream
+  Content-Type that made the TV refuse a working stream, and the encoder
+  `-framerate` that has to be the source rate or the HLS timeline drifts.
+  [Cast to a TV](docs/USAGE.md#cast-to-a-tv-over-dlna).
+
 **0.28.2** (2026-10-04, upstream). Neural settings now do what they say, and say
 what they do. Renders made with the default settings are reused.
 
@@ -890,6 +912,7 @@ subtitles, HDR, the render quality ladder and `--render`.
 | Render one frame / four seconds / the marked clip | `F` / `Shift+F` / `Ctrl+R` |
 | Generate frames; cancel a conversion | **DLSS > Generate frames**; `Esc` |
 | Frame generation during playback | `Ctrl+Alt+G` (the **Interpolate** pill) |
+| Cast to a TV | The toolbar's cast button (no key) |
 | Neural settings | `Ctrl+N` |
 | Export with DLSS stages | `Ctrl+S` |
 | Image adjustments | `Ctrl+E` |

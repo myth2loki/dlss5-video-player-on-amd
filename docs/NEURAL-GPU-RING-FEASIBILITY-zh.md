@@ -2,7 +2,7 @@
 
 > 状态：**提案，未实现**。日期：2026-11-24。
 > 前置阅读：`docs/PLAN-neural-payload-memory-cache-zh.md` §四方案 C、§五风险清单；
-> `docs/CHROMECAST-CAST-PLAN-zh.md` §12.2 / §14；
+> `docs/CAST-DLNA-zh.md` §5（抓帧选源）/ §15（doc 14.x 对照）；
 > `docs/BENCHMARK-METRIC-VALIDITY-zh.md`（指标有效性）、`docs/MOTION-GUIDE-AB-zh.md`（A/B 门禁）。
 >
 > **一句话结论**：C 不是"把缓存搬进内存"，而是**重新定义神经帧的交付边界**。
@@ -159,7 +159,7 @@ helper 进程产帧
 
 ### A5 投屏 capture：enum 两档 + 内部三档，别混为一谈
 - 当前 enum **只有两档**：`CaptureSource { NeuralOutput, PresentOutput }`（`D3D12Renderer.h:138`）。
-- `PresentOutput` 内部按**三档纹理**选源（历史文档 `CHROMECAST-CAST-PLAN-zh.md:416-419` 为准，§12.2 已被 §14 覆盖）：
+- `PresentOutput` 内部按**三档纹理**选源（`docs/CAST-DLNA-zh.md` §5）：
   NGX 在-service → descriptor 1；`UpscalePresentActive()` → `UpscaleSRV`；都没有 → descriptor 4（`m_dlssColor` 解码源）。
 - `CaptureSlots=4`（`D3D12Renderer.h:373`）；投屏喂 `pipe:0` raw BGRA（`CastEncoder.cpp:150-151`），**capture readback 必须保留**。
 - C 之后：三档要改成"从新 GPU ring 的哪一档取"；`drainBase` 硬闸依赖的帧号见 A1；几何跟随 renderer（`main.cpp:12703`），不能写死 1920×1080。

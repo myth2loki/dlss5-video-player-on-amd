@@ -499,6 +499,51 @@ generation offers such a switch - the player reopens the passthrough stream
 once the display has settled, about a second and a half later, and logs
 `the display changed mode; reopening the passthrough stream`.
 
+## Casting finds no TV, or the TV shows nothing
+
+Discovery, the stream and the TV's own playback are three separate links, and
+each fails differently. Read the log for which one broke before changing
+anything.
+
+**The menu says `No DLNA devices found`.** Discovery is SSDP multicast on the
+LAN. Run the player on the same subnet as the TV (a guest network or a VPN that
+takes over routing will hide it), and check that the TV's DLNA/media-renderer
+setting is on. A row labelled `DIAL · not a DMR` is a device that answered but
+cannot accept the stream - a phone-casting endpoint, not a renderer - so it is
+not a discovery bug. A row labelled `offline` answered a previous scan and has
+since gone quiet; **Rescan devices** retries, and a TV that was just switched on
+needs one.
+
+**The cast starts and the TV says the content cannot be played.** This is the
+oldest failure in the path and it has two causes, both fixed in the shipping
+build: the playlist must be served as `application/vnd.apple.mpegurl` and the
+segments as `video/mp2t` (everything as `application/octet-stream` gets HTTP 200s
+and a refusal), and the DMR's first playlist request must not arrive before the
+first segment exists (it fetches the instant `SetAVTransportURI` returns and
+never retries). If you see this in a build that has both fixes, treat it as a
+new bug and keep the log.
+
+**The TV plays for a while and then buffers repeatedly.** The live playlist is a
+24-second window, so a stream whose timeline advances slower than real time runs
+out of it. That was a fixed encoder input rate against a 23.976 fps source; the
+player now takes the rate from the source. A source whose frame rate is unknown
+still falls back to 30.
+
+**Nothing reaches the TV at all.** The stream is served on TCP 8080 from the
+machine's LAN IPv4; a local firewall prompt that was dismissed, a VPN, or another
+program already holding 8080 leaves the TV fetching nothing. The HLS temp
+directory is `%TEMP%\dlss5-cast-hls` and is emptied per cast.
+
+**Sound is wrong or missing on the TV.** The TV receives its own AAC track,
+decoded separately from the local output at the player's position, and the local
+endpoint is muted while casting. A silent track in the source stays silent, and
+local audio returns when the cast stops.
+
+**Seeking does not move the TV.** By design: the cast keeps its own timeline and
+is not re-anchored on a seek. Stop and start the cast to continue from the new
+position. Pausing is different - the last frame keeps being sent, so the TV stays
+in playback.
+
 ## Preferences do not persist
 
 The existing `DLSSVideoPlayer.ini` is stored beside the executable. Run from a
