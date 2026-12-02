@@ -66,7 +66,8 @@ inline std::string AmdNeuralSettingsDocument(TemporalStability accumulation, uin
                                              bool laterPassSkip = false, uint32_t style = 1,
                                              uint32_t temporalMode = 0,
                                              std::string_view runtime = "mochizuki",
-                                             std::string_view mochizukiOptions = {})
+                                             std::string_view mochizukiOptions = {},
+                                             uint32_t nrReuseDivisor = 0)
 {
     // The runtime names the whole network: two runtimes in one pack are two
     // differently trained models behind two DLLs, so `backend=amd-<runtime>` is
@@ -127,6 +128,12 @@ inline std::string AmdNeuralSettingsDocument(TemporalStability accumulation, uin
     // named as what it is rather than as another pass.
     if (temporalMode != 0)
         document += "temporal-mode=" + std::to_string(temporalMode) + "\n";
+    // Inference reuse changes the picture: a reused frame carries the last
+    // evaluation's residual instead of a fresh one. Off writes no term, so an
+    // older render keeps its key; a moved divisor must not be served a render
+    // made at another cadence.
+    if (nrReuseDivisor >= 2 && nrReuseDivisor <= kMaxNrReuseDivisor)
+        document += "nr-reuse=1/" + std::to_string(nrReuseDivisor) + "\n";
     return document;
 }
 
@@ -216,6 +223,12 @@ inline std::string CanonicalNeuralSettingsForBackend(NeuralBackend backend,
         // the Small model away, so the pair cannot occur and a caller that
         // hands both is handing a mode that will not run.
         if (amdTemporalMode != 0) term += " temporal-mode=" + std::to_string(amdTemporalMode);
+        // A reused frame is a different picture from a fresh evaluation at the
+        // same settings, so a live session and a cache entry must not cross a
+        // divisor change. Off stays absent, which is the key every earlier
+        // render carried.
+        if (settings.nrReuseDivisor >= 2 && settings.nrReuseDivisor <= kMaxNrReuseDivisor)
+            term += " nr-reuse=1/" + std::to_string(settings.nrReuseDivisor);
         return term;
     }
     return CanonicalNeuralSettings(settings);

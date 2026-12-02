@@ -109,6 +109,7 @@ std::vector<NeuralAddonOverride> NeuralAddonOverridesFor(const NeuralSettings& s
 bool LoadNeuralSettings(const std::filesystem::path& ini, NeuralSettings& settings)
 {
     const std::wstring path = AbsoluteIni(ini);
+    int reuseDivisor = static_cast<int>(settings.nrReuseDivisor);
     const bool present[]{
         ReadFloat(path, L"Intensity", settings.intensity, 0.0f, kIntensityMax),
         ReadFloat(path, L"LocalTone", settings.localTone, 0.0f, 2.0f),
@@ -119,12 +120,16 @@ bool LoadNeuralSettings(const std::filesystem::path& ini, NeuralSettings& settin
         ReadInt(path, L"Style", settings.style, 0, 2),
         ReadBool(path, L"AutoMask", settings.autoMask),
         ReadInt(path, L"Passes", settings.passes, 1, kMaxNeuralPasses),
+        ReadInt(path, L"ReuseDivisor", reuseDivisor, 0, static_cast<int>(kMaxNrReuseDivisor)),
         ReadInt(path, L"Route", settings.route, 0, 1),
         ReadBool(path, L"ChainedHistory", settings.chainedHistory),
     };
     // The migration of a pre-Off value: see skin_structure. The next save
     // writes the normalized value back.
     settings.skinStructure = skin_structure::Normalize(settings.skinStructure);
+    // 1 is not a divisor: it would mean a reused frame forever. A hand-edited
+    // or stale value lands on Off rather than silently changing the picture.
+    settings.nrReuseDivisor = NormalizeNrReuseDivisor(static_cast<uint32_t>(reuseDivisor));
     return std::ranges::any_of(present, [](bool value) { return value; });
 }
 
@@ -141,6 +146,7 @@ bool SaveNeuralSettings(const std::filesystem::path& ini, const NeuralSettings& 
         WriteKey(path, L"Style", std::to_string(settings.style)),
         WriteKey(path, L"AutoMask", settings.autoMask ? "1" : "0"),
         WriteKey(path, L"Passes", std::to_string(settings.passes)),
+        WriteKey(path, L"ReuseDivisor", std::to_string(settings.nrReuseDivisor)),
         WriteKey(path, L"Route", std::to_string(settings.route)),
         WriteKey(path, L"ChainedHistory", settings.chainedHistory ? "1" : "0"),
     };

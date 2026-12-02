@@ -1,4 +1,5 @@
 #include "OfflineNeuralRenderer.h"
+#include "NeuralSettings.h"
 #include "AmdLmxxfPolicy.h"
 #include "PlatformPaths.h"
 #include "Utf8Text.h"
@@ -2986,6 +2987,11 @@ struct AmdLmxxfEvaluatorAdapter {
     // for another style, the evaluator is rebuilt, the module reloads and the
     // file is read again before the network is built.
     uint32_t broughtUpStyle{1};
+    // NR inference reuse is bring-up state: its textures and PSO are built with
+    // the evaluator. A moved divisor must rebuild it rather than inherit a
+    // scheduler made for another cadence.
+    uint32_t broughtUpNrReuse{0};
+    uint32_t jobNrReuse{0};
     // Which of the pack's two runtimes the bring-up loaded, and the picture
     // controls it was handed. Both are bring-up facts on Mochizuki: the DLL and
     // the network behind it differ per kind, and the controls are repeated to
@@ -3051,6 +3057,7 @@ struct AmdLmxxfEvaluatorAdapter {
     // Normalised here as the writer normalises it, so the reuse question and the
     // file say the same thing.
     void SetStyle(uint32_t style){jobStyle=amd_lmxxf::NormalizedAmdStyle(style);}
+    void SetNrReuse(uint32_t divisor){jobNrReuse=NormalizeNrReuseDivisor(divisor);}
     bool Initialize(HWND,uint32_t w,uint32_t h,uint32_t ow,uint32_t oh,double rate,
                     const GuideControls& controls,PixelLayout layout,
                     const SourceColorDescription& color){
@@ -3077,7 +3084,8 @@ struct AmdLmxxfEvaluatorAdapter {
                broughtUpSmallModel==jobSmallModel&&
                broughtUpKind==config.kind&&broughtUpMochizuki==config.mochizuki&&
                broughtUpSkinProtect==jobSkinProtect&&broughtUpPredict==jobPredict&&
-               broughtUpSkip==jobSkip&&broughtUpStyle==jobStyle&&broughtUpOutputW==jobOutputW&&
+               broughtUpSkip==jobSkip&&broughtUpStyle==jobStyle&&
+               broughtUpNrReuse==jobNrReuse&&broughtUpOutputW==jobOutputW&&
                broughtUpOutputH==jobOutputH&&broughtUpTenBit==config.tenBitCapture&&
                broughtUpDither==config.captureDither&&
                broughtUpSourceConversion==conversion;
@@ -3096,6 +3104,7 @@ struct AmdLmxxfEvaluatorAdapter {
         broughtUpPredict=jobPredict;
         broughtUpSkip=jobSkip;
         broughtUpStyle=jobStyle;
+        broughtUpNrReuse=jobNrReuse;
         broughtUpOutputW=jobOutputW;
         broughtUpOutputH=jobOutputH;
         if(evaluator->Initialize(nullptr,w,h,ow,oh,fps,controls)){
@@ -3248,7 +3257,12 @@ struct AmdLmxxfEvaluatorAdapter {
     // KEPT, unlike production's device: its whole cost is the module load and the
     // session arming, and the runtime's history is restarted through the per-frame
     // reset flag the job's first submit carries, so a rebuild would buy nothing.
-    void ResetForJob(const GuideControls&){DiscardPending();}
+    void ResetForJob(const GuideControls&){
+        DiscardPending();
+        // A new job is a new frame sequence even when the evaluator was kept:
+        // a residual from the previous job's last frame is not this job's key.
+        if(evaluator)evaluator->ResetNrReuseForJob();
+    }
     // Nothing here hands a workset back: this backend has no NGX feature for an
     // idle helper to release. False says "not released" rather than "nothing to
     // release", which is the same answer a production adapter gives when its
@@ -3995,6 +4009,11 @@ NeuralRenderResult OfflineNeuralRenderer::RunAmdJob(const NeuralRenderRequest& r
     // through the same file; on Mochizuki both are session state, so they travel
     // in the config and are handed over before its network is built.
     state.amdEvaluator.config.style = amd_lmxxf::NormalizedAmdStyle(request.amdStyle);
+    // Inference reuse is the evaluator's own scheduling and pass, not a runtime
+    // key: it lives in the worker's config and changes nothing in the runtime's
+    // configuration file. Normalised so an out-of-range request is Off.
+    state.amdEvaluator.config.reuseDivisor = NormalizeNrReuseDivisor(request.amdNrReuseDivisor);
+    state.amdEvaluator.SetNrReuse(state.amdEvaluator.config.reuseDivisor);
     state.amdEvaluator.config.modelPasses =
         request.amdPasses < 1u ? 1u : (request.amdPasses > 3u ? 3u : request.amdPasses);
     state.amdEvaluator.config.mochizuki = request.mochizuki;

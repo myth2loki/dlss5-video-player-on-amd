@@ -726,6 +726,9 @@ void neural_settings_round_trip_and_format_renodx_overrides()
     tuned.autoMask = false;
     tuned.passes = 3;
     tuned.chainedHistory = false;
+    // Inference reuse is the worker's own cadence, not an add-on key: it is
+    // saved in [NeuralSettings] and normalised on the way in.
+    tuned.nrReuseDivisor = 3;
     const auto tunedOverrides = NeuralAddonOverridesFor(tuned);
     CHECK_EQ(std::string("0.750000"), tunedOverrides[0].second);
     CHECK_EQ(std::string("0.250000"), tunedOverrides[3].second);
@@ -751,10 +754,23 @@ void neural_settings_round_trip_and_format_renodx_overrides()
     CHECK(text.find("[Playback]") != std::string::npos);
     CHECK(text.find("[NeuralSettings]") != std::string::npos);
     CHECK(text.find("Intensity=0.750000") != std::string::npos);
+    CHECK(text.find("ReuseDivisor=3") != std::string::npos);
     // Out-of-range and partial entries clamp and keep defaults elsewhere.
-    Write(ini, "[NeuralSettings]\r\nIntensity=9\r\nSkinStructure=-4\r\nPreset=7\r\nAutoMask=5\r\n");
+    Write(ini, "[NeuralSettings]\r\nIntensity=9\r\nSkinStructure=-4\r\nPreset=7\r\nAutoMask=5\r\n"
+               "ReuseDivisor=1\r\n");
     NeuralSettings clamped;
     CHECK(LoadNeuralSettings(ini, clamped));
+    // 1 would mean "reuse every frame", which cannot be done without a stale
+    // residual: a hand-edited 1 lands on Off, as does 5 or -1.
+    CHECK_EQ(0u, clamped.nrReuseDivisor);
+    CHECK_EQ(0u, NormalizeNrReuseDivisor(1));
+    CHECK_EQ(2u, NormalizeNrReuseDivisor(2));
+    CHECK_EQ(4u, NormalizeNrReuseDivisor(4));
+    CHECK_EQ(0u, NormalizeNrReuseDivisor(5));
+    Write(ini, "[NeuralSettings]\r\nReuseDivisor=4\r\n");
+    NeuralSettings fourth;
+    CHECK(LoadNeuralSettings(ini, fourth));
+    CHECK_EQ(4u, fourth.nrReuseDivisor);
     // Intensity holds at what the runtime applies (kIntensityMax), not the add-on's 2.
     CHECK_EQ(kIntensityMax, clamped.intensity);
     CHECK_EQ(-1.0f, clamped.skinStructure);
@@ -877,6 +893,19 @@ void the_retained_settings_term_reads_only_what_the_backend_reads()
     // different parts of it.
     CHECK(CanonicalNeuralSettingsForBackend(NeuralBackend::Amd, single) !=
           CanonicalNeuralSettingsForBackend(NeuralBackend::Nvidia, single));
+    // A reused frame is a different picture from a fresh evaluation, so the
+    // cadence is a retained-coverage term on AMD. Off stays absent, which is
+    // the key every render before the switch carried; NVIDIA never reads it.
+    NeuralSettings reused = single; reused.nrReuseDivisor = 3;
+    CHECK_EQ(std::string("passes=1 nr-reuse=1/3"),
+             CanonicalNeuralSettingsForBackend(NeuralBackend::Amd, reused));
+    CHECK(CanonicalNeuralSettingsForBackend(NeuralBackend::Amd, single) !=
+          CanonicalNeuralSettingsForBackend(NeuralBackend::Amd, reused));
+    NeuralSettings stale = single; stale.nrReuseDivisor = 1;
+    CHECK_EQ(CanonicalNeuralSettingsForBackend(NeuralBackend::Amd, single),
+             CanonicalNeuralSettingsForBackend(NeuralBackend::Amd, stale));
+    CHECK_EQ(CanonicalNeuralSettingsForBackend(NeuralBackend::Nvidia, reused),
+             CanonicalNeuralSettingsForBackend(NeuralBackend::Nvidia, single));
     // The skin switch is the runtime's and lives beside the count in the same
     // file, so it arrives as its own argument - and counts only above one pass,
     // where the runtime actually blends it in.

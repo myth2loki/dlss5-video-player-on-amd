@@ -744,6 +744,55 @@ void the_frame_rate_reaches_the_helper_exactly_test()
     }
 }
 
+void amd_inference_reuse_reaches_the_helper_only_when_enabled_test()
+{
+    NeuralRenderRequest request = TestRequest(L"source.mkv");
+    // The whole AMD block of the launch line is conditional on the backend;
+    // a default NVIDIA request carries none of it, including this key.
+    request.backend = NeuralBackend::Amd;
+    const HANDLE metadata = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(123));
+    auto view = [](const std::vector<std::wstring>& arguments) {
+        std::vector<std::wstring_view> values{L"NeuralWorker.exe"};
+        for (const auto& argument : arguments) values.emplace_back(argument);
+        return values;
+    };
+    // Absent means Off, which is every job before this switch existed: the
+    // worker must not see a key at all, rather than a "0" a newer helper wrote.
+    const auto off = neural_worker_detail::BuildWorkerArguments(request, metadata, nullptr, false);
+    for (const auto& argument : off) CHECK(argument != L"--amd-nr-reuse");
+    const auto parsedOff = neural_worker_detail::ParseWorkerArguments(view(off));
+    CHECK(parsedOff.has_value());
+    if (parsedOff) CHECK_EQ(uint32_t{0}, parsedOff->request.amdNrReuseDivisor);
+    for (const uint32_t divisor : {2u, 3u, 4u}) {
+        NeuralRenderRequest reused = request;
+        reused.amdNrReuseDivisor = divisor;
+        const auto arguments = neural_worker_detail::BuildWorkerArguments(reused, metadata, nullptr, false);
+        const auto parsed = neural_worker_detail::ParseWorkerArguments(view(arguments));
+        CHECK(parsed.has_value());
+        if (parsed) CHECK_EQ(divisor, parsed->request.amdNrReuseDivisor);
+    }
+    // 1 would mean "reuse every frame", which cannot be done without a stale
+    // residual chain, and 5 is off the ladder. Both are refused in the helper
+    // instead of silently becoming a different cadence. The writer never emits
+    // 0, but if an older build did, reading it as Off is the safe answer.
+    for (const wchar_t* bad : {L"1", L"5", L"x"}) {
+        NeuralRenderRequest reused = request;
+        reused.amdNrReuseDivisor = 3;
+        auto arguments = neural_worker_detail::BuildWorkerArguments(reused, metadata, nullptr, false);
+        for (size_t index = 0; index + 1 < arguments.size(); ++index)
+            if (arguments[index] == L"--amd-nr-reuse") arguments[index + 1] = bad;
+        CHECK(!neural_worker_detail::ParseWorkerArguments(view(arguments)).has_value());
+    }
+    NeuralRenderRequest toZero = request;
+    toZero.amdNrReuseDivisor = 3;
+    auto zeroArguments = neural_worker_detail::BuildWorkerArguments(toZero, metadata, nullptr, false);
+    for (size_t index = 0; index + 1 < zeroArguments.size(); ++index)
+        if (zeroArguments[index] == L"--amd-nr-reuse") zeroArguments[index + 1] = L"0";
+    const auto parsedZero = neural_worker_detail::ParseWorkerArguments(view(zeroArguments));
+    CHECK(parsedZero.has_value());
+    if (parsedZero) CHECK_EQ(uint32_t{0}, parsedZero->request.amdNrReuseDivisor);
+}
+
 void temporal_settings_reach_the_helper_only_off_their_defaults_test()
 {
     NeuralRenderRequest request = TestRequest(L"source.mkv");
@@ -3524,6 +3573,7 @@ int wmain(int argc, wchar_t** argv)
     nonexistent_helper_fails_test();
     helper_main_parser_accepts_normal_and_restarted_contracts_test();
     the_frame_rate_reaches_the_helper_exactly_test();
+    amd_inference_reuse_reaches_the_helper_only_when_enabled_test();
     temporal_settings_reach_the_helper_only_off_their_defaults_test();
     benchmark_guide_sources_leave_the_shared_parser_canonical_test();
     guide_files_round_trip_the_estimator_grid_bit_for_bit_test();

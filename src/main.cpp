@@ -414,6 +414,7 @@ static constexpr int IDC_NS_SKIN_PROTECT = 7351;
 static constexpr int IDC_NS_MP_PREDICT = 7352;
 static constexpr int IDC_NS_MP_SKIP = 7353;
 static constexpr int IDC_NS_TEMPORAL_MODE = 7354;
+static constexpr int IDC_NS_NR_REUSE = 7355;
 // The Mochizuki group. Its own block of ids so nothing can be read or written by
 // a dialog that did not build it: on lmxxf and on NVIDIA these controls do not
 // exist, and every reader here guards on the handle.
@@ -3171,7 +3172,7 @@ private:
         // The Mochizuki controls are part of the key only when they are not the
         // runtime's defaults: the empty string leaves every earlier key as it was.
         settingsSnapshot_=AmdNeuralSettingsDocument(in_.temporal.stability,in_.amdPasses,in_.amdSmallModel,in_.amdSkinProtect,in_.amdMultiPassPredict,in_.amdMultiPassSkip,in_.amdStyle,in_.amdTemporalMode,AmdNrRuntimeName(in_.amdNrRuntime),
-            in_.amdNrRuntime==AmdNrRuntime::Mochizuki?FormatMochizukiOptions(in_.mochizuki):std::string{});
+            in_.amdNrRuntime==AmdNrRuntime::Mochizuki?FormatMochizukiOptions(in_.mochizuki):std::string{},in_.backend==NeuralBackend::Amd?in_.settings.nrReuseDivisor:0u);
         settingsDigest_=Sha256Bytes(*settingsSnapshot_);
         if(!settingsDigest_){completion_->result.detail=L"The neural settings digest could not be computed.";return false;}
         return true;
@@ -3368,6 +3369,8 @@ private:
         // comes from the helper package, while the module is the backend's.
         request.backend=in_.backend;request.amdRuntimeDirectory=in_.amdRuntimeDirectory;
         request.amdTemporalMode=in_.amdTemporalMode;
+        request.amdNrReuseDivisor=in_.backend==NeuralBackend::Amd
+            ?NormalizeNrReuseDivisor(in_.settings.nrReuseDivisor):0u;
         // The runtime reads this key once, when the network is built, so it is
         // written before the job rather than into it - and written here rather
         // than when the settings were loaded, because a command-line render
@@ -8659,6 +8662,11 @@ private:
         check(IDC_NS_MP_PREDICT,m_amdMultiPassPredict);
         select(IDC_NS_MP_SKIP,m_amdMultiPassSkip?1:0);
         select(IDC_NS_TEMPORAL_MODE,static_cast<int>(amd_lmxxf::NormalizedAmdTemporalMode(m_amdTemporalMode)));
+        // The reuse ladder's index is the divisor minus one: 0 is Off, and
+        // 2/3/4 are the only values the scheduler accepts. A stale value is
+        // normalised here, the same way it is on load and in the worker.
+        select(IDC_NS_NR_REUSE,m_neuralSettings.nrReuseDivisor>=2
+                                   ?static_cast<int>(m_neuralSettings.nrReuseDivisor)-1:0);
         // Chained history only governs passes 2+, so it is dead UI at one
         // pass rather than a setting that quietly does nothing.
         if(HWND chained=GetDlgItem(h,IDC_NS_CHAINED))EnableWindow(chained,m_neuralSettings.passes>1);
@@ -8755,6 +8763,11 @@ private:
         // the way the skin slider keeps its value behind the mask.
         m_amdTemporalMode=amd_lmxxf::NormalizedAmdTemporalMode(
             static_cast<uint32_t>(sel(IDC_NS_TEMPORAL_MODE,static_cast<int>(m_amdTemporalMode))));
+        // The combo is only built for AMD. Reading it on NVIDIA would turn a
+        // dead control into a live setting that no runtime uses.
+        if(GetDlgItem(h,IDC_NS_NR_REUSE))
+            m_neuralSettings.nrReuseDivisor=NormalizeNrReuseDivisor(
+                static_cast<uint32_t>(sel(IDC_NS_NR_REUSE,0)+1));
         if(HWND chained=GetDlgItem(h,IDC_NS_CHAINED))EnableWindow(chained,m_neuralSettings.passes>1);
         // Same dependency the Enable path states: the switch renders nothing at
         // one pass, so moving the pass combo has to move its greyed state too.
@@ -8975,6 +8988,14 @@ private:
         CreateAdjustmentRow(h,IDC_NS_INTENSITY,L"neural.settings.intensity",208+top,L"neural.tip.intensity",100,0,true,240);
         CreateAdjustmentRow(h,IDC_NS_SKIN,L"neural.settings.skin",250+top,L"neural.tip.skin",0,0,true,240);
         CreateNeuralCheck(h,IDC_NS_AUTOMASK,L"neural.settings.automask",132,286+top,236,L"neural.tip.automask");
+        // Inference reuse is the worker's own scheduling, so it is not a row
+        // either runtime's DLL owns: one control under Look, shown only where it
+        // can run. It sits below the last Look row rather than in the right
+        // column, whose two layouts are runtime-specific and already full.
+        if(m_opt.neuralBackend==NeuralBackend::Amd)
+            CreateNeuralCombo(h,IDC_NS_NR_REUSE,L"neural.settings.nr_reuse",312+top,
+                              {L"Off",L"1 of 2 frames",L"1 of 3 frames",L"1 of 4 frames"},
+                              L"neural.tip.nr_reuse",0,300);
         // The right column is the one place the two AMD runtimes disagree about
         // what the panel should ask, so it is built from the selection rather
         // than shared: lmxxf's stacking and temporal switches have no meaning on
@@ -9060,18 +9081,21 @@ private:
         // Mochizuki's column gained one row (the RenoDX on/off hint) on top of
         // the two one-click looks, so the note and button row move down with it.
         const int drop=mochizukiColumns?82:0;
-        DialogControl(h,L"STATIC",L"",SS_LEFT|SS_NOPREFIX,16,372+drop,1008,20,IDC_NS_STATE,DialogAnchor::StretchNote);
-        DialogControl(h,L"STATIC",T(L"neural.settings.note").c_str(),SS_LEFT,16,396+drop,1008,38,0,DialogAnchor::StretchNote);
-        HWND adjust=DialogControl(h,L"BUTTON",T(L"neural.settings.open_adjustments").c_str(),WS_TABSTOP|BS_OWNERDRAW,16,442+drop,170,30,IDC_NS_OPEN_ADJUST,DialogAnchor::BottomLeft);
-        HWND reset=DialogButton(h,L"neural.settings.reset",IDC_NS_RESET,714,442+drop,86,30);
-        HWND apply=DialogButton(h,L"neural.settings.apply",IDC_NS_APPLY,808,442+drop,122,30,true);
-        DialogButton(h,L"neural.settings.close",IDC_NS_CLOSE,938,442+drop,86,30);
+        const int foot=372+34;
+        DialogControl(h,L"STATIC",L"",SS_LEFT|SS_NOPREFIX,16,foot+drop,1008,20,IDC_NS_STATE,DialogAnchor::StretchNote);
+        DialogControl(h,L"STATIC",T(L"neural.settings.note").c_str(),SS_LEFT,16,foot+24+drop,1008,38,0,DialogAnchor::StretchNote);
+        HWND adjust=DialogControl(h,L"BUTTON",T(L"neural.settings.open_adjustments").c_str(),WS_TABSTOP|BS_OWNERDRAW,16,foot+70+drop,170,30,IDC_NS_OPEN_ADJUST,DialogAnchor::BottomLeft);
+        HWND reset=DialogButton(h,L"neural.settings.reset",IDC_NS_RESET,714,foot+70+drop,86,30);
+        HWND apply=DialogButton(h,L"neural.settings.apply",IDC_NS_APPLY,808,foot+70+drop,122,30,true);
+        DialogButton(h,L"neural.settings.close",IDC_NS_CLOSE,938,foot+70+drop,86,30);
         AddTip(h,reset,L"neural.tip.reset");AddTip(h,apply,L"neural.tip.apply");AddTip(h,adjust,L"neural.tip.open_adjustments");
         SyncNeuralSettingControls(h);
         CaptureSettingsDesignLayout(h);
     }
 
-    static constexpr int kNeuralDesignW=1040,kNeuralDesignH=486;
+    // One extra row for the AMD inference-reuse ladder: it sits under the
+    // Look column's last row, and the note and button strip moves down with it.
+    static constexpr int kNeuralDesignW=1040,kNeuralDesignH=520;
     // Mochizuki's column is one row taller than lmxxf's (the two one-click
     // looks), so the window is too, and everything below that row moves with
     // it. Everything that asks for the panel's size goes through here.
@@ -9392,6 +9416,11 @@ private:
             const bool restart=BackendReadsNeuralSettings(m_opt.neuralBackend)||
                                m_temporalSettings.stability!=m_liveRenderSettings.temporal.stability||
                                m_neuralSettings.passes!=m_liveRenderSettings.neural.passes||
+                               // The reuse cadence is the worker's own pass:
+                               // a session already running was built with a
+                               // different number of key frames, and leaving
+                               // it up would show the previous cadence.
+                               m_neuralSettings.nrReuseDivisor!=m_liveRenderSettings.neural.nrReuseDivisor||
                                // The route is a wider question than the count:
                                // it decides whether the grading layer runs at all,
                                // so a session left under the previous one renders
@@ -9493,7 +9522,7 @@ private:
             // it back, and the setting the user thinks they picked never
             // reaches the render. Adding a control without adding it to this
             // line is the one mistake this dialog invites, and it is silent.
-            if(((id==IDC_NS_STYLE||id==IDC_NS_PASSES||id==IDC_NS_SCENE_CUTS||id==IDC_NS_STABILITY||id==IDC_NS_MP_SKIP||id==IDC_NS_MZ_NETWORK)&&code==CBN_SELCHANGE)||
+            if(((id==IDC_NS_STYLE||id==IDC_NS_PASSES||id==IDC_NS_SCENE_CUTS||id==IDC_NS_STABILITY||id==IDC_NS_MP_SKIP||id==IDC_NS_MZ_NETWORK||id==IDC_NS_NR_REUSE)&&code==CBN_SELCHANGE)||
                ((id==IDC_NS_AUTOMASK||id==IDC_NS_GUIDE_MV||id==IDC_NS_GUIDE_DEPTH||id==IDC_NS_CHAINED||id==IDC_NS_SKIN_PROTECT||id==IDC_NS_MP_PREDICT||
                  id==IDC_NS_MZ_APPLY||id==IDC_NS_MZ_PREPROCESS||id==IDC_NS_MZ_INT4||id==IDC_NS_RENODX)&&code==BN_CLICKED)){
                 // The owner-drawn check boxes do not flip their own check: the

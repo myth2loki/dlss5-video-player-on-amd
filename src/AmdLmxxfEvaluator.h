@@ -86,6 +86,10 @@ struct AmdLmxxfEvaluatorConfig {
     // session state, handed over with MochizukiNrSetControls before the network
     // is built.
     uint32_t style{1};
+    // Source frames per NR evaluation when inference reuse is enabled (0 off,
+    // 2/3/4 the offered rungs). This is the worker's own scheduling: no runtime
+    // key, no model change, and never active until a motion field exists.
+    uint32_t reuseDivisor{0};
     // The rest of the runtime's own panel, handed over with the style (see
     // MochizukiNrControls in third_party/mochizuki). The five values that share
     // a name with NeuralSettings are filled from it by the caller, so a preset
@@ -272,6 +276,9 @@ public:
     uint64_t EvaluationCount() const override;
     uint64_t NeuralEvaluations() const override;
     void ResetTemporal() override;
+    // Drops the reuse residual between jobs. A retained evaluator inherits its
+    // device, but not a key frame from a job whose frames are no longer current.
+    void ResetNrReuseForJob() noexcept;
     NeuralRenderFailure LastFailure() const override;
     double LastNeuralGpuMs() const override;
     uint64_t PeakLocalVideoMemoryMiB() const override;
@@ -316,6 +323,10 @@ public:
     // Wall time of the last Submit, which is what a receipt's per-frame pacing
     // would carry. The runtime's own GetTimings network_ms is LastNeuralGpuMs.
     double LastSubmitMs() const noexcept { return lastSubmitMs_; }
+    // How many frames were synthesized from an earlier evaluation rather than
+    // run through the runtime. Diagnostic only: the evidence counters still
+    // count every produced frame, as they did before this switch existed.
+    uint64_t NrReusedFrames() const noexcept { return nrReusedFrames_; }
     // The history= token from the runtime's own GetStatus, refreshed after every
     // lease frame. "off" means the frame rendered spatially and says so nowhere
     // else. "priming" is the first frame of a run, which has no history to fuse
@@ -495,6 +506,12 @@ private:
     bool RecordTemporalAccumulation(ID3D12GraphicsCommandList* list,
                                     const temporal_stability::Plan& plan,
                                     const FrameIdentity& frame);
+    // NR inference reuse. The key textures hold the last fully evaluated
+    // frame's source and neural output; a reused frame warps only their difference.
+    bool RecordNrReuseKey(ID3D12GraphicsCommandList* list, ID3D12Resource* produced);
+    bool RecordNrReuse(ID3D12GraphicsCommandList* list, const GuideFrame* guides);
+    bool SubmitReusedFrame(const std::vector<uint8_t>& bgra, const FrameIdentity& id,
+                           const GuideFrame* guides, std::vector<uint8_t>& out);
     // The accumulation's own copy of the motion field, at the extent the pass
     // samples it at. `motion_` carries the field in its top-left corner of a
     // frame-sized texture - the runtime's own contract - while the pass reads
@@ -626,6 +643,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12RootSignature> accumulationRootSig_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> psoDecode_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> psoAccumulate_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoNrReuse_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoNrReuse16_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> psoEncode_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> accumulationSrvHeap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> accumulationRtvHeap_;
@@ -634,6 +653,15 @@ private:
     // is 8-bit sRGB, the same as the runtime's own frame and the same as what the
     // pass's t3/t4 expect to linearise themselves.
     Microsoft::WRL::ComPtr<ID3D12Resource> sourceSlot_[2];
+    // The last fully evaluated frame's source and neural output, both 8-bit
+    // sRGB-encoded BGRA. Only written when inference reuse is enabled.
+    Microsoft::WRL::ComPtr<ID3D12Resource> reuseSourcePrev_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> reuseNeuralPrev_;
+    D3D12_RESOURCE_STATES reuseSourceState_{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+    D3D12_RESOURCE_STATES reuseNeuralState_{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+    bool reuseKeyValid_{false};
+    uint32_t reuseFrameIndex_{0};
+    uint64_t nrReusedFrames_{0};
     // The stabilized output per slot, in FP16 because it is what a recursive
     // filter is accumulated in: an 8-bit slot would quantise once per blend and
     // the rungs would stop separating from each other.

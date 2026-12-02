@@ -38,6 +38,12 @@ struct NeuralSettings {
     int style{0};                // NRStyle
     bool autoMask{true};         // NRAutoMask
     int passes{1};               // NRPasses
+    // AMD inference reuse: 0 off, or 2/3/4 source frames per NR evaluation.
+    // One of every N frames reuses the previous evaluation's residual, warped
+    // by this frame's motion field; the other N-1 frames are full evaluations.
+    // It never stacks two reused frames, so a bad vector can affect one frame.
+    // NVIDIA has no such switch: the field is left at 0 on that backend.
+    uint32_t nrReuseDivisor{0};
     // The parent question on the Mochizuki runtime: 0 stacks the model (the
     // passes ladder above), 1 hands the frame to that runtime's RenoDX layer
     // instead. The two are exclusive rather than additive - the adapter's renodx
@@ -59,6 +65,16 @@ inline constexpr float kIntensityMax = 1.0f;
 
 // RenoDX 6.5.3 stacks the model at most four times (NRPasses 1..4).
 inline constexpr int kMaxNeuralPasses = 4;
+
+// The reuse ladder is deliberately sparse: 0 is off, and 2/3/4 are the three
+// measured points. Any other value is an off value, not a smaller divisor -
+// handing 1 to the scheduler would mean "reuse every frame", which the chain
+// cannot do without a stale residual.
+inline constexpr uint32_t kMaxNrReuseDivisor = 4;
+inline uint32_t NormalizeNrReuseDivisor(uint32_t value) noexcept
+{
+    return value >= 2 && value <= kMaxNrReuseDivisor ? value : 0u;
+}
 
 // Whether a render stacks passes with a strength control below 1.00 - the case
 // where writing NRPass{2..4}Intensity/Color changes the picture, and so the one
