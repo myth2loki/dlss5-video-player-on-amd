@@ -13392,19 +13392,118 @@ void neural_presets_round_trip_and_default_to_the_shipped_settings_test()
         CHECK(preset.settings.preset >= 0 && preset.settings.preset <= 3);
         CHECK(preset.settings.style >= 0 && preset.settings.style <= 2);
 
-        // Recognised by both lookups, and by its own key.
-        CHECK_EQ(index, IndexOf(preset.settings));
+        // Recognised by its own key, and by the state match over the whole
+        // recipe: NeuralSettings alone for the four NVIDIA presets, plus the
+        // route, the layer knobs and the effective override list for the two
+        // AMD Mochizuki RenoDX presets.
+        CHECK_EQ(index, IndexOf(preset.settings, PresetRenoDx(preset), PresetMochizukiOptions(preset)));
         CHECK_EQ(index, IndexOfKey(preset.key));
+        if (preset.renoDxRoute) {
+            // The RenoDX presets carry what the runtime really reads: route on,
+            // [RenoDX] knobs inside the clamps LoadRenoDxSettings reads, and ten
+            // look pairs whose names and values the evaluator's control table
+            // accepts (an unknown name is dropped with a log line and the
+            // preset would render without it).
+            CHECK_EQ(preset.settings.route, 1);
+            CHECK(!preset.renoDxOverride.empty());
+            const RenoDxSettings reno = PresetRenoDx(preset);
+            for (int field = 0; field < RenoDxSettings::Count; ++field)
+                CHECK(reno.value[field] >= RenoDxSettings::kLow[field] &&
+                      reno.value[field] <= RenoDxSettings::kHigh[field]);
+            const auto pairs = ParseRenoDxPresetOverrides(preset.renoDxOverride);
+            CHECK_EQ(pairs.size(), std::size(kRenoDxPresetOverrideKeys));
+            for (const auto& [name, value] : pairs) {
+                CHECK(IsRenoDxPresetOverrideKey(name));
+                bool known = false;
+                for (const auto& field : amd_mochizuki::kControlFields)
+                    if (name == field.name && value >= field.low && value <= field.high) known = true;
+                CHECK(known);
+            }
+            // ApplyNeuralRoute appends the route keys after the preset's pairs.
+            const MochizukiOptions options = PresetMochizukiOptions(preset);
+            CHECK(options.overrides.size() > pairs.size());
+        } else {
+            // The NVIDIA look presets are still their NeuralSettings alone.
+            CHECK_EQ(index, IndexOf(preset.settings));
+        }
     }
 
-    // Distinct keys, labels and settings: two presets that resolve to the same
-    // settings would make IndexOf ambiguous and the UI show the wrong one.
+    // Distinct keys, labels and recipes: two presets that resolve to the same
+    // state would make IndexOf ambiguous and the UI show the wrong one. The two
+    // RenoDX presets share their NeuralSettings (neutral controls, route 1) and
+    // differ in the layer knobs / look pairs instead.
     for (size_t a = 0; a < kPresetCount; ++a)
         for (size_t b = a + 1; b < kPresetCount; ++b) {
             CHECK(kPresets[a].key != kPresets[b].key);
             CHECK(kPresets[a].label != kPresets[b].label);
-            CHECK(!(kPresets[a].settings == kPresets[b].settings));
+            const bool sameRecipe = kPresets[a].settings == kPresets[b].settings &&
+                                    kPresets[a].renoDxRoute == kPresets[b].renoDxRoute &&
+                                    kPresets[a].renoDx == kPresets[b].renoDx &&
+                                    kPresets[a].renoDxOverride == kPresets[b].renoDxOverride;
+            CHECK(!sameRecipe);
         }
+
+    // Applying a RenoDX preset is detected as that preset, and moving any one of
+    // the three parts it owns - route, layer knobs, override list - lands on
+    // Custom again. rdx-01 and rdx-03 share NeuralSettings and differ in passes.
+    {
+        const size_t rdx01 = IndexOfKey("rdx-01");
+        const size_t rdx03 = IndexOfKey("rdx-03");
+        CHECK(rdx01 < kPresetCount && rdx03 < kPresetCount && rdx01 != rdx03);
+        const Preset& first = kPresets[rdx01];
+        const Preset& second = kPresets[rdx03];
+        CHECK(first.renoDxRoute && second.renoDxRoute);
+        CHECK(first.settings == second.settings);
+        CHECK(!(PresetRenoDx(first) == PresetRenoDx(second)));
+        const RenoDxSettings reno = PresetRenoDx(first);
+        const MochizukiOptions applied = PresetMochizukiOptions(first);
+        CHECK_EQ(rdx01, IndexOf(first.settings, reno, applied));
+        NeuralSettings otherRoute = first.settings;
+        otherRoute.route = 0;
+        // Route off on the neutral controls IS the Standard preset (its
+        // settings have route 0); moving any control as well lands on Custom.
+        CHECK_EQ(size_t{0}, IndexOf(otherRoute, reno, applied));
+        otherRoute.localTone = 1.25f;
+        CHECK_EQ(kPresetCount, IndexOf(otherRoute, reno, applied));
+        RenoDxSettings otherKnob = reno;
+        otherKnob.value[RenoDxSettings::Detail] = 0.75;
+        CHECK_EQ(kPresetCount, IndexOf(first.settings, otherKnob, applied));
+    }
+
+    // The merge that persists the look: the preset's ten pairs replace an
+    // earlier preset's or a hand-edited one of the same name, any other pair
+    // the user put in MochizukiOverride survives, and with no foreign pair the
+    // line reads back as the preset's own state after a restart.
+    {
+        const std::string merged = MergeRenoDxPresetOverrides(
+            "reno_mvec_scale_x=1.20;reno_style=2;reno_intensity=0.91;reno_look_halo=0.05;reno_norm_governor=1",
+            kRenoDx03Override);
+        const auto pairs = ParseRenoDxPresetOverrides(merged);
+        CHECK_EQ(pairs.size(), std::size(kRenoDxPresetOverrideKeys) + 2);
+        CHECK_EQ(pairs.front().first, std::string("reno_mvec_scale_x"));
+        CHECK_EQ(pairs.front().second, 1.20);
+        // Surviving hand-written pairs stay in front of the preset's ten; the
+        // preset's own pairs end the line, its last one being reno_look_halo.
+        CHECK_EQ(pairs[1].first, std::string("reno_norm_governor"));
+        CHECK_EQ(pairs[1].second, 1.0);
+        CHECK_EQ(pairs.back().first, std::string("reno_look_halo"));
+        auto value = [&](std::string_view name) {
+            for (const auto& [key, number] : pairs)
+                if (key == name) return number;
+            return -999.0;
+        };
+        CHECK_EQ(value("reno_style"), 0.0);
+        CHECK_EQ(value("reno_intensity"), 1.0);
+        CHECK_EQ(value("reno_look_midtones"), 0.75);
+        CHECK_EQ(value("reno_look_halo"), 0.05);
+        CHECK_EQ(value("reno_resolution_scale"), 0.85);
+        const size_t rdx03 = IndexOfKey("rdx-03");
+        MochizukiOptions reread;
+        reread.overrides = ParseRenoDxPresetOverrides(
+            MergeRenoDxPresetOverrides("reno_style=2;reno_intensity=0.91;reno_look_halo=0.05", kRenoDx03Override));
+        ApplyNeuralRoute(reread, true, PresetRenoDx(kPresets[rdx03]));
+        CHECK(reread.overrides == PresetMochizukiOptions(kPresets[rdx03]).overrides);
+    }
 
     // Editing a preset is the expected path, and lands on Custom rather than
     // on a neighbouring preset.

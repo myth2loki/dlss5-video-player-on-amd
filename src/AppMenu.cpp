@@ -234,11 +234,21 @@ HMENU CreateMenuBar(const Localizer& localizer, bool youtubeAvailable)
     // nobody picks it. Disabled, because it is a statement and not a choice.
     // The numbers and how to reproduce them are in NeuralPresets.h.
     AppendMenuW(presets, MF_STRING | MF_GRAYED, 0,
-                L"All four render in the same time (6.3 s measured) - they change the look");
+                L"The four NVIDIA presets render in the same time (6.3 s measured) - they change the look");
     AppendMenuW(presets, MF_SEPARATOR, 0, nullptr);
+    bool renoPresetHeader = false;
     for (size_t index = 0; index < neural_presets::kPresetCount; ++index) {
-        const std::wstring label(neural_presets::kPresets[index].label.begin(),
-                                 neural_presets::kPresets[index].label.end());
+        const neural_presets::Preset& preset = neural_presets::kPresets[index];
+        // The two AMD Mochizuki RenoDX presets are their own block: they write
+        // the route and the RenoDX layer as well as a look, and they cost one
+        // and two network passes rather than the NVIDIA presets' flat 6.3 s.
+        if (preset.renoDxRoute && !renoPresetHeader) {
+            AppendMenuW(presets, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(presets, MF_STRING | MF_GRAYED, 0,
+                        L"AMD Mochizuki RenoDX route (measured on RX 9070 XT; turns the route on)");
+            renoPresetHeader = true;
+        }
+        const std::wstring label(preset.label.begin(), preset.label.end());
         AppendMenuW(presets, MF_STRING, IDM_NEURAL_PRESET_FIRST + index, label.c_str());
     }
     // Ends the radio block and is never selectable: it reports that a control

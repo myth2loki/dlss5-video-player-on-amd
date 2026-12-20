@@ -194,6 +194,27 @@ inline constexpr ControlField kControlFields[] = {
     {"reno_auto_mask", offsetof(MochizukiNrControls, reno_auto_mask), ControlField::Kind::Bool, 0.f, 1.f},
     {"reno_skin_independent", offsetof(MochizukiNrControls, reno_skin_independent), ControlField::Kind::Bool, 0.f, 1.f},
     {"reno_passes", offsetof(MochizukiNrControls, reno_passes), ControlField::Kind::Uint, 1.f, 30.f},
+    // The fast-pass block the 1.14.0 (mz-082) ABI inserted between reno_passes
+    // and reno_unlock_passes (12 fields, 48 bytes). The 2026-10-28 header had
+    // none of them, so with the shipped DLL every field after reno_passes was
+    // written 48 bytes early and the package read it as one of these - a look
+    // knob landing in fast_fine, network_model landing at 528 where the package
+    // reads proxy_anchor_nits (so the small network was never selected). Their
+    // ranges are the header's: NRPassesMode 0 legacy / 1 fast; NRFastMethod 0
+    // Extrapolation, 1 Feedback, 2 Hybrid, 3 Edit strength; passes 1..8; fine
+    // 0..2; edit strength 0..4.
+    {"reno_passes_mode", offsetof(MochizukiNrControls, reno_passes_mode), ControlField::Kind::Uint, 0.f, 1.f},
+    {"reno_fast_method", offsetof(MochizukiNrControls, reno_fast_method), ControlField::Kind::Uint, 0.f, 3.f},
+    {"reno_fast_passes_0", offsetof(MochizukiNrControls, reno_fast_passes_0), ControlField::Kind::Float, 1.f, 8.f},
+    {"reno_fast_halo_limit_0", offsetof(MochizukiNrControls, reno_fast_halo_limit_0), ControlField::Kind::Bool, 0.f, 1.f},
+    {"reno_fast_fine_0", offsetof(MochizukiNrControls, reno_fast_fine_0), ControlField::Kind::Float, 0.f, 2.f},
+    {"reno_fast_passes_1", offsetof(MochizukiNrControls, reno_fast_passes_1), ControlField::Kind::Float, 1.f, 8.f},
+    {"reno_fast_halo_limit_1", offsetof(MochizukiNrControls, reno_fast_halo_limit_1), ControlField::Kind::Bool, 0.f, 1.f},
+    {"reno_fast_fine_1", offsetof(MochizukiNrControls, reno_fast_fine_1), ControlField::Kind::Float, 0.f, 2.f},
+    {"reno_fast_passes_2", offsetof(MochizukiNrControls, reno_fast_passes_2), ControlField::Kind::Float, 1.f, 8.f},
+    {"reno_fast_halo_limit_2", offsetof(MochizukiNrControls, reno_fast_halo_limit_2), ControlField::Kind::Bool, 0.f, 1.f},
+    {"reno_fast_fine_2", offsetof(MochizukiNrControls, reno_fast_fine_2), ControlField::Kind::Float, 0.f, 2.f},
+    {"reno_fast_edit_strength", offsetof(MochizukiNrControls, reno_fast_edit_strength), ControlField::Kind::Float, 0.f, 4.f},
     {"reno_unlock_passes", offsetof(MochizukiNrControls, reno_unlock_passes), ControlField::Kind::Bool, 0.f, 1.f},
     {"reno_chained_history", offsetof(MochizukiNrControls, reno_chained_history), ControlField::Kind::Bool, 0.f, 1.f},
     // What a later pass of the RenoDX stack does on its own. The package

@@ -12,6 +12,17 @@
  * comment says 0 is the default; the ones defaulting to 1 or -1 have to be
  * written explicitly. SetControls sanitises every value, so an out-of-range one
  * is clamped rather than rejected.
+ *
+ * 2026-12-20: updated to the 580-byte layout of the shipped 1.14.0 runtime
+ * (mz-082 tree, 2026-11-06): twelve reno_fast_* fields sit between reno_passes
+ * and reno_unlock_passes. The 2026-10-28 revision this header was first vendored
+ * at was 532 bytes; SetControls zero-fills the package's size and copies the
+ * header's bytes into it, so with the old header every reno_* field after
+ * reno_passes (look, resolution scale, per-pass, chained history, mvec scale)
+ * and network_model landed 48 bytes early - in the fast fields - and the
+ * package's own size (580, probed by MochizukiControlsSize) is what the runtime
+ * checks. Keep this header byte-for-byte the package's layout: it is an
+ * exact-size ABI, not an append-only one.
  */
 
 #define MOCHIZUKI_NR_EXPORT
@@ -108,6 +119,18 @@ extern "C"
         uint32_t reno_auto_mask;
         uint32_t reno_skin_independent;
         uint32_t reno_passes;
+        uint32_t reno_passes_mode;    /* NRPassesMode: 0 legacy (reno_passes), 1 fast */
+        uint32_t reno_fast_method;    /* NRFastMethod: 0 Extrapolation, 1 Feedback, 2 Hybrid, 3 Edit strength */
+        float reno_fast_passes_0;     /* NRFastExtrapolationPasses 1..8 */
+        uint32_t reno_fast_halo_limit_0;
+        float reno_fast_fine_0;
+        float reno_fast_passes_1;     /* NRFastFeedbackPasses */
+        uint32_t reno_fast_halo_limit_1;
+        float reno_fast_fine_1;
+        float reno_fast_passes_2;     /* NRFastHybridPasses */
+        uint32_t reno_fast_halo_limit_2;
+        float reno_fast_fine_2;
+        float reno_fast_edit_strength; /* NRFastEditStrength 0..4 */
         uint32_t reno_unlock_passes;
         uint32_t reno_chained_history;
         float reno_pass_transfer_0;

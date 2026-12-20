@@ -436,6 +436,17 @@ static constexpr int IDC_NS_MZ_PASS3_PRESET = 7379;
 static constexpr int IDC_NS_RENODX = 7377;
 // Opens the RenoDX Settings tool window; greyed while the route is off.
 static constexpr int IDC_NS_RENODX_SETTINGS = 7380;
+// Opens the Mochizuki passes page: the pass ladder, the per-pass door and the
+// two one-click later-pass looks, kept off the neural panel in a tool window of
+// their own the way the RenoDX knobs are. Greyed under the RenoDX route, which
+// runs the network once whatever the ladder says.
+static constexpr int IDC_NS_MZ_PASSES_SETTINGS = 7381;
+// The passes page's own footer. The page reuses IDC_NS_PASSES, IDC_NS_MZ_PASSES
+// and the two preset ids above (GetDlgItem is per window, so the same ids name
+// the page's copies).
+static constexpr int IDC_MZP_RESET = 7382;
+static constexpr int IDC_MZP_APPLY = 7383;
+static constexpr int IDC_MZP_CLOSE = 7384;
 // That dialog's block. 7401-7409 are the encoder's, 7501-7510 the export
 // dialog's and the timecode strip's, so this starts past both; the sliders take
 // their readout at id+100 (see CreateAdjustmentRow), which is why the block is
@@ -7828,24 +7839,49 @@ private:
                    :(m_liveWindowSeconds<=240.0?IDM_NEURAL_WINDOW_180:IDM_NEURAL_WINDOW_300))));
             app_menu::CheckRadioCommand(menu,IDM_NEURAL_WINDOW_OFF,IDM_NEURAL_WINDOW_300,windowCommand);
             // Custom ends the block, so a settings edit that leaves every preset
-            // shows as Custom rather than leaving the last one checked.
-            const size_t presetIndex=neural_presets::IndexOf(m_neuralSettings);
+            // shows as Custom rather than leaving the last one checked. The
+            // RenoDX presets carry the route, the layer knobs and the look
+            // overrides too, so the match is over all of that state.
+            const size_t presetIndex=CurrentNeuralPresetIndex();
             CheckMenuRadioItem(menu,IDM_NEURAL_PRESET_FIRST,IDM_NEURAL_PRESET_CUSTOM,
                                presetIndex==neural_presets::kPresetCount
                                    ?IDM_NEURAL_PRESET_CUSTOM
                                    :UINT(IDM_NEURAL_PRESET_FIRST+presetIndex),
                                MF_BYCOMMAND);
+            // The two RenoDX presets write the AMD Mochizuki runtime's route and
+            // its RenoDX layer; on NVIDIA neither key reaches a pixel, so they
+            // are greyed there like the AMD style rows below instead of being a
+            // click that changes nothing.
+            if(const HMENU owner=app_menu::FindMenuContainingCommand(menu,IDM_NEURAL_PRESET_FIRST)){
+                const UINT renoPresetState=MF_BYCOMMAND|
+                    (m_opt.neuralBackend==NeuralBackend::Amd&&m_amdNrRuntime==AmdNrRuntime::Mochizuki?MF_ENABLED:MF_GRAYED);
+                for(size_t index=0;index<neural_presets::kPresetCount;++index)
+                    if(neural_presets::kPresets[index].renoDxRoute)
+                        EnableMenuItem(owner,UINT(IDM_NEURAL_PRESET_FIRST+index),renoPresetState);
+            }
             // The AMD style, the presets' neighbour in the same submenu and its
             // own radio block. Greyed on NVIDIA: DLSS5_STYLE is the AMD
             // runtime's key and nothing on the other backend reads it, so a
             // clickable row there would be a control that renders nothing.
+            // Greyed and left with no bullet on the RenoDX route too: there the
+            // runtime reads reno.style (reno_style in MochizukiOverride, set by
+            // the preset) and never model.style, so the saved DLSS5_STYLE is
+            // bypassed - a checked row beside the checked rdx preset would claim
+            // two live choices when only one reaches a pixel (measured 2026-12-20:
+            // style 0/1/2 under rdx-01 are byte-identical).
             if(const HMENU owner=app_menu::FindMenuContainingCommand(menu,IDM_NEURAL_AMD_STYLE_FIRST)){
-                CheckMenuRadioItem(owner,IDM_NEURAL_AMD_STYLE_FIRST,
-                                   IDM_NEURAL_AMD_STYLE_FIRST+IDM_NEURAL_AMD_STYLE_COUNT-1,
-                                   UINT(IDM_NEURAL_AMD_STYLE_FIRST+amd_lmxxf::NormalizedAmdStyle(m_amdStyle)),
-                                   MF_BYCOMMAND);
+                const bool renoDxRoute=m_opt.neuralBackend==NeuralBackend::Amd&&
+                                       m_amdNrRuntime==AmdNrRuntime::Mochizuki&&m_neuralSettings.route==1;
+                if(renoDxRoute)
+                    for(UINT style=0;style<IDM_NEURAL_AMD_STYLE_COUNT;++style)
+                        CheckMenuItem(owner,IDM_NEURAL_AMD_STYLE_FIRST+style,MF_BYCOMMAND|MF_UNCHECKED);
+                else
+                    CheckMenuRadioItem(owner,IDM_NEURAL_AMD_STYLE_FIRST,
+                                       IDM_NEURAL_AMD_STYLE_FIRST+IDM_NEURAL_AMD_STYLE_COUNT-1,
+                                       UINT(IDM_NEURAL_AMD_STYLE_FIRST+amd_lmxxf::NormalizedAmdStyle(m_amdStyle)),
+                                       MF_BYCOMMAND);
                 const UINT styleState=MF_BYCOMMAND|
-                    (m_opt.neuralBackend==NeuralBackend::Amd?MF_ENABLED:MF_GRAYED);
+                    (m_opt.neuralBackend==NeuralBackend::Amd&&!renoDxRoute?MF_ENABLED:MF_GRAYED);
                 for(UINT style=0;style<IDM_NEURAL_AMD_STYLE_COUNT;++style)
                     EnableMenuItem(owner,IDM_NEURAL_AMD_STYLE_FIRST+style,styleState);
             }
@@ -8513,9 +8549,34 @@ private:
         if(const size_t open=label.rfind(" (");open!=std::string_view::npos&&label.back()==')')label=label.substr(0,open);
         return T(L"neural.preset.custom_from")+std::wstring(label.begin(),label.end());
     }
+    // The preset the live state is, over everything the preset owns: the
+    // NeuralSettings for the four NVIDIA look presets, plus the route, the
+    // [RenoDX] layer knobs and the effective MochizukiOverride list for the two
+    // RenoDX presets (rdx-01 / rdx-03). kPresetCount is Custom - a real state
+    // once a control or knob is moved away from the preset.
+    size_t CurrentNeuralPresetIndex()const{
+        return neural_presets::IndexOf(m_neuralSettings,m_renoDx,m_mochizuki);
+    }
+    // Writes the preset's ten MochizukiOverride pairs into the saved line and
+    // keeps every other pair the user may have put there (the key is also the
+    // hand-edited door for Mochizuki knobs this panel has no field for). The
+    // runtime is handed that line at start-up through ReadSavedMochizukiOptions,
+    // so the selection survives a restart; a failure is not fatal because the
+    // same pairs also enter m_mochizuki directly.
+    void PersistMochizukiOverride(std::string_view presetOverrides){
+        wchar_t buffer[1024]{};
+        const DWORD length=GetPrivateProfileStringW(L"AmdNeural",L"MochizukiOverride",L"",buffer,
+            static_cast<DWORD>(std::size(buffer)),SettingsPath().c_str());
+        std::string existing;
+        for(DWORD i=0;i<length;++i)
+            if(buffer[i]>=0x20&&buffer[i]<=0x7e)existing.push_back(static_cast<char>(buffer[i]));
+        const std::string merged=neural_presets::MergeRenoDxPresetOverrides(existing,presetOverrides);
+        const std::wstring wide(merged.begin(),merged.end());
+        WritePrivateProfileStringW(L"AmdNeural",L"MochizukiOverride",wide.c_str(),SettingsPath().c_str());
+    }
     void SyncNeuralPresetControls(HWND h){
         HWND combo=GetDlgItem(h,IDC_NS_PRESET);if(!combo)return;
-        const size_t current=neural_presets::IndexOf(m_neuralSettings);
+        const size_t current=CurrentNeuralPresetIndex();
         if(current<neural_presets::kPresetCount)m_lastNeuralPreset=current;
         const std::wstring custom=CustomPresetLabel();
         const int presets=int(neural_presets::kPresetCount);
@@ -8572,18 +8633,19 @@ private:
         if(HWND apply=GetDlgItem(dialog,IDC_NS_APPLY);apply&&(IsWindowEnabled(apply)!=FALSE)!=state.applyEnabled)EnableWindow(apply,state.applyEnabled);
     }
 
-    // The per-pass door follows the ladder it sits beside. One pass has no
-    // second pass to configure, so there is nothing to open and the button is
-    // hidden rather than disabled: a greyed door on a one-pass panel asks a
-    // question nobody can answer. A window already open is closed when the
-    // ladder drops below what it shows - its columns would edit values the
-    // render no longer reads.
+    // The per-pass door follows the ladder it sits beside (on the Mochizuki
+    // passes page; on the other backends the ladder stays on the panel and no
+    // door exists there). One pass has no second pass to configure, so there is
+    // nothing to open and the button is hidden rather than disabled: a greyed
+    // door on a one-pass page asks a question nobody can answer. A window
+    // already open is closed when the ladder drops to one pass or below what it
+    // shows - its columns would edit values the render no longer reads.
     void UpdatePerPassDoor(HWND h){
-        // Read the ladder the panel is showing rather than the stored value:
+        // Read the ladder the page is showing rather than the stored value:
         // the combo changes the moment it is picked, the setting is only read
         // back on the same message, and a door that lags one step behind the
         // dropdown is a door that opens the wrong number of columns.
-        int passes=m_neuralSettings.passes;
+        int passes=static_cast<int>(m_neuralSettings.passes);
         if(HWND ladder=GetDlgItem(h,IDC_NS_PASSES)){
             const int index=int(SendMessageW(ladder,CB_GETCURSEL,0,0));
             if(index!=CB_ERR)passes=std::clamp(index+1,1,4);
@@ -8598,9 +8660,11 @@ private:
             ShowWindow(button,passes>=2?SW_SHOW:SW_HIDE);
         // Two passes show one column, three show two. A window built for the
         // other count is closed whichever way the ladder moved: leaving it up
-        // would show a pass the render does not run, or hide one it does.
+        // would show a pass the render does not run, or hide one it does. At
+        // one pass there is no later pass at all, so a window left from a
+        // two-pass ladder closes too.
         const int wanted=passes>=3?3:2;
-        if(m_passWnd&&IsWindow(m_passWnd)&&m_passColumns!=wanted)
+        if(m_passWnd&&IsWindow(m_passWnd)&&(m_passColumns!=wanted||passes<2))
             DestroyWindow(m_passWnd);
     }
 
@@ -8634,8 +8698,12 @@ private:
         // Two items, index = value: 0 is the 310.8.0 network and 1 the small
         // one, so unlike the pass ladder above there is no offset to get wrong.
         select(IDC_NS_MZ_NETWORK,m_mochizuki.networkModel>1?0:int(m_mochizuki.networkModel));
-        // Two items, index = value, like the network combo above.
-        SetCheckBoxState(GetDlgItem(h,IDC_NS_RENODX),m_neuralSettings.route==1);
+        // Two items, index = value, like the network combo above. On lmxxf the
+        // row stays up greyed (the RenoDX layer is Mochizuki's), so it shows
+        // unchecked there rather than a saved route that runtime never reads.
+        SetCheckBoxState(GetDlgItem(h,IDC_NS_RENODX),
+                         m_opt.neuralBackend==NeuralBackend::Amd&&m_amdNrRuntime==AmdNrRuntime::Mochizuki&&
+                         m_neuralSettings.route==1);
         // The combo lists 1..4 and the setting IS the pass count, so the
         // index is one below it.
         // The AMD combo's first rung is the Small model rather than a pass
@@ -8702,6 +8770,16 @@ private:
         // NRStyle. Writing both from this one value is what makes the panel, the
         // menu and the render say the same thing; letting the field keep its own
         // copy is how the row shipped reading "Natural" over a Standard frame.
+        // Under the RenoDX route (read from the checkbox, since this runs before
+        // the route assignment below) the pass style comes from reno_style in
+        // MochizukiOverride, not from DLSS5_STYLE: reading the greyed row would
+        // move m_amdStyle and m_neuralSettings.style for a picture that does not
+        // read either - and dropping the preset's NeuralSettings match does the
+        // rest. Left untouched, it keeps its saved value like the other rows
+        // greyed by a route they do not belong to.
+        const bool renoDxRoutePending=checked(IDC_NS_RENODX)&&m_opt.neuralBackend==NeuralBackend::Amd&&
+                                      m_amdNrRuntime==AmdNrRuntime::Mochizuki;
+        if(!renoDxRoutePending)
         {
             const int asked=std::clamp(sel(IDC_NS_STYLE,std::clamp(m_neuralSettings.style,0,2)),0,2);
             m_neuralSettings.style=m_opt.neuralBackend==NeuralBackend::Amd
@@ -8725,8 +8803,18 @@ private:
         // stale 3 into the key of a render that ran once.
         // The RenoDX switch is the route: on hands the frame to the grading
         // layer, off stacks the model. Read before the ladder because it decides
-        // what the ladder means.
-        m_neuralSettings.route=checked(IDC_NS_RENODX)?1:0;
+        // what the ladder means. On AMD lmxxf the row is shown disabled and is
+        // not an editor: the grading layer only exists in the Mochizuki
+        // package, and reading the greyed box would clear the saved route.
+        if(HWND reno=GetDlgItem(h,IDC_NS_RENODX)){
+            if(m_opt.neuralBackend==NeuralBackend::Amd&&m_amdNrRuntime!=AmdNrRuntime::Mochizuki){
+                // keep the saved route
+            }else{
+                m_neuralSettings.route=CheckBoxState(reno)?1:0;
+            }
+        }else{
+            m_neuralSettings.route=0;
+        }
         const bool renoDxRoute=m_neuralSettings.route==1&&m_opt.neuralBackend==NeuralBackend::Amd&&
                                m_amdNrRuntime==AmdNrRuntime::Mochizuki;
         // Three ladders, three mappings, and reading one with another's rule is
@@ -8739,21 +8827,40 @@ private:
             // No Small rung here, so the index is one below the count. The
             // lmxxf model switch is left alone: it has nothing to do with this
             // runtime and it is still set the way that panel left it.
-            m_neuralSettings.passes=renoDxRoute?1:std::clamp(sel(IDC_NS_PASSES,m_neuralSettings.passes-1)+1,1,3);
+            // The ladder lives on the passes page now, so this panel normally
+            // has no combo to read: leave the count the page owns alone then.
+            // The RenoDX route still pins it to one pass either way - that
+            // route runs the network once whatever the ladder says.
+            if(HWND combo=GetDlgItem(h,IDC_NS_PASSES)){
+                const int index=int(SendMessageW(combo,CB_GETCURSEL,0,0));
+                const int rung=index==CB_ERR?static_cast<int>(m_neuralSettings.passes)-1:index;
+                m_neuralSettings.passes=renoDxRoute?1:std::clamp(rung+1,1,3);
+            } else if(renoDxRoute){
+                m_neuralSettings.passes=1;
+            }
         } else if(m_opt.neuralBackend==NeuralBackend::Amd){
             // The AMD ladder's first rung is the Small model: it reads as a single
             // Original pass everywhere below - the stacking switches grey out at
             // one pass - while the model itself travels as its own switch. NVIDIA
-            // keeps the add-on's 1..4 ladder.
-            const int rung=sel(IDC_NS_PASSES,m_amdSmallModel?0:m_neuralSettings.passes);
-            m_amdSmallModel=rung<=0;
-            m_neuralSettings.passes=m_amdSmallModel?1:std::clamp(rung,1,3);
+            // keeps the add-on's 1..4 ladder. The ladder lives on the passes page
+            // now, so this panel has no combo to read: leave the model and count
+            // the page owns alone when it is absent.
+            if(HWND combo=GetDlgItem(h,IDC_NS_PASSES)){
+                const int rung=int(SendMessageW(combo,CB_GETCURSEL,0,0));
+                if(rung!=CB_ERR){
+                    m_amdSmallModel=rung<=0;
+                    m_neuralSettings.passes=m_amdSmallModel?1:std::clamp(rung,1,3);
+                }
+            }
         } else {
             m_neuralSettings.passes=std::clamp(sel(IDC_NS_PASSES,m_neuralSettings.passes-1)+1,1,4);
         }
-        m_neuralSettings.chainedHistory=checked(IDC_NS_CHAINED);
-        m_amdSkinProtect=checked(IDC_NS_SKIN_PROTECT);
-        m_amdMultiPassPredict=checked(IDC_NS_MP_PREDICT);
+        // Each of these sits on the passes page for AMD now, so only read one
+        // this dialog actually built: an absent box would read as unchecked and
+        // clear a setting the page owns.
+        if(HWND box=GetDlgItem(h,IDC_NS_CHAINED))m_neuralSettings.chainedHistory=CheckBoxState(box);
+        if(HWND box=GetDlgItem(h,IDC_NS_SKIN_PROTECT))m_amdSkinProtect=CheckBoxState(box);
+        if(HWND box=GetDlgItem(h,IDC_NS_MP_PREDICT))m_amdMultiPassPredict=CheckBoxState(box);
         m_amdMultiPassSkip=sel(IDC_NS_MP_SKIP,m_amdMultiPassSkip?1:0)!=0;
         // Read as the rung it is, including while the control is greyed out by
         // the Small model: the value is kept for when the Small rung is left,
@@ -8808,15 +8915,29 @@ private:
         // The route greys what belongs to the route it did not take: under
         // RenoDX the runtime builds the network for a single pass, so the ladder,
         // the per-pass dialog and the two later-pass presets are all controls
-        // over a count the picture never runs. Under Passes the grading layer is
+        // over a count the picture never runs. They sit on the passes page now,
+        // so the door to it is greyed here and the page greys its own controls
+        // (see SyncPassesPageControls). Under Passes the grading layer is
         // simply off - it has no control of its own on this panel to grey.
+        // The AMD style row is the same case on the other side: under RenoDX the
+        // pass style comes from reno_style (MochizukiOverride), never from
+        // DLSS5_STYLE / MochizukiNrControls::style, so the row is greyed and its
+        // value is kept for when the route is switched off.
         const bool renoDxRoute=m_opt.neuralBackend==NeuralBackend::Amd&&
                                m_amdNrRuntime==AmdNrRuntime::Mochizuki&&m_neuralSettings.route==1;
-        for(const int id:{IDC_NS_PASSES,IDC_NS_MZ_PASSES,IDC_NS_MZ_PASS2_PRESET,IDC_NS_MZ_PASS3_PRESET})
+        for(const int id:{IDC_NS_PASSES,IDC_NS_MZ_PASSES_SETTINGS,IDC_NS_STYLE})
             if(HWND control=GetDlgItem(h,id))EnableWindow(control,!renoDxRoute);
         // The RenoDX Settings door opens the only editor of [RenoDX]; its knobs
-        // are inert while the route is off, so the door is too.
+        // are inert while the route is off, so the door is too. On lmxxf the
+        // layer does not exist at all, so the door and the switch beside it stay
+        // greyed and the row's line says which runtime has them.
         if(HWND renoBtn=GetDlgItem(h,IDC_NS_RENODX_SETTINGS))EnableWindow(renoBtn,renoDxRoute);
+        if(HWND renoCheck=GetDlgItem(h,IDC_NS_RENODX))
+            EnableWindow(renoCheck,m_opt.neuralBackend==NeuralBackend::Amd&&
+                                      m_amdNrRuntime==AmdNrRuntime::Mochizuki);
+        // The passes page is a separate window: it follows the route when the
+        // switch on this panel moves while the page is up.
+        if(m_passesPageWnd&&IsWindow(m_passesPageWnd))SyncPassesPageControls(m_passesPageWnd);
     }
 
     // The persisted guide switches also drive the live (non-cached) guide
@@ -8900,66 +9021,87 @@ private:
     void BuildMochizukiCostGroup(HWND h,int top,int right){
         CreateSettingsGroupHeading(h,L"neural.settings.group_cost",12+top,right,400);
         // The parent question, as a switch rather than a dropdown: on hands the
-        // frame to the runtime's RenoDX grading layer, off stacks the model (the
-        // ladder below). The ladder and the per-pass door are greyed under
-        // RenoDX because that route runs the network once whatever the ladder
-        // says. The knob window it opens is greyed beside the switch it depends
-        // on - RenoDX values do nothing while the route is off.
+        // frame to the runtime's RenoDX grading layer, off stacks the model.
+        // The knob window it opens is greyed beside the switch it depends on -
+        // RenoDX values do nothing while the route is off.
         CreateNeuralCheck(h,IDC_NS_RENODX,L"neural.settings.renodx",12+right,38+top,300,L"neural.tip.renodx");
         {
             HWND button=DialogControl(h,L"BUTTON",T(L"neural.settings.renodx_open").c_str(),
-                WS_TABSTOP|BS_OWNERDRAW,332+right,36+top,200,26,IDC_NS_RENODX_SETTINGS);
+                WS_TABSTOP|BS_OWNERDRAW,332+right,36+top,168,26,IDC_NS_RENODX_SETTINGS);
             AddTip(h,button,L"neural.tip.renodx_open");
         }
-        // The one line the panel owes the user: the route's knobs are inert
-        // while it is off, so a switch left unchecked does not hide a picture it
-        // did not change. Stays put under both routes so the rule reads either way.
-        DialogControl(h,L"STATIC",T(L"neural.settings.renodx_hint").c_str(),SS_LEFT,12+right,66+top,460,20,0);
-        CreateNeuralCombo(h,IDC_NS_PASSES,L"neural.settings.passes",92+top,
-                          {L"1 (single pass)",L"2 passes",L"3 passes"},L"neural.tip.passes",right,170);
-        // Right of the ladder, because it is the same question: the count picks
-        // how many passes run, this opens the look for the later ones. One door
-        // for both: the dialog it opens shows one column at two passes and two
-        // at three, so there is nothing to choose before opening it.
+        // The pass ladder, the per-pass door and the two one-click later-pass
+        // looks moved to a page of their own: one subject (how many passes run
+        // and what the later ones look like) that had outgrown the column. The
+        // row reads like the RenoDX one above it - a caption on the left naming
+        // what the door edits ("Neural passes"), the door on the right in the
+        // same column as "RenoDX 设置…". Greyed under the RenoDX route, which
+        // runs the network once whatever the ladder says.
         {
-            HWND passes=DialogControl(h,L"BUTTON",T(L"neural.settings.mz_passes").c_str(),WS_TABSTOP|BS_OWNERDRAW,
-                                      832,89+top,150,26,IDC_NS_MZ_PASSES);
-            AddTip(h,passes,L"neural.tip.mz_passes");
+            HWND label=DialogControl(h,L"STATIC",T(L"neural.settings.passes").c_str(),SS_LEFT,12+right,73+top,300,20,0);
+            AddTip(h,label,L"neural.tip.mz_passes_open");
+            HWND button=DialogControl(h,L"BUTTON",T(L"neural.settings.mz_passes_open").c_str(),
+                WS_TABSTOP|BS_OWNERDRAW,332+right,70+top,168,26,IDC_NS_MZ_PASSES_SETTINGS);
+            AddTip(h,button,L"neural.tip.mz_passes_open");
         }
-        // One click each. Not a dropdown: there is no choice to make - it is
-        // "give this pass the look that measured best at its depth", and every
-        // value is written at once (docs 15.8).
-        CreateSettingsGroupHeading(h,L"neural.settings.group_later_passes",120+top,right,400);
-        {
-            const auto preset=[&](int id,const wchar_t* label,const wchar_t* tip,int x){
-                if(HWND button=DialogControl(h,L"BUTTON",T(label).c_str(),WS_TABSTOP|BS_OWNERDRAW,
-                                             x,142+top,236,26,id))
-                    AddTip(h,button,tip);
-            };
-            preset(IDC_NS_MZ_PASS2_PRESET,L"neural.settings.mz_pass2_preset",
-                   L"neural.tip.mz_pass2_preset",right);
-            preset(IDC_NS_MZ_PASS3_PRESET,L"neural.settings.mz_pass3_preset",
-                   L"neural.tip.mz_pass3_preset",right+248);
-        }
-        CreateSettingsGroupHeading(h,L"neural.settings.group_mochizuki",174+top,right,400);
+        CreateSettingsGroupHeading(h,L"neural.settings.group_mochizuki",106+top,right,400);
         // Which of the two networks the runtime builds. Its own row above the
         // runtime's sliders because it is the wider question: the two are
         // differently trained models, not two settings of one, and every value
         // below it means something different on each. A combo rather than a
         // check box so the row already reads which release each file comes from.
-        CreateNeuralCombo(h,IDC_NS_MZ_NETWORK,L"neural.settings.mz_network",194+top,
+        CreateNeuralCombo(h,IDC_NS_MZ_NETWORK,L"neural.settings.mz_network",126+top,
                           {L"310.8.0 \u00b7 original (599 weights, dlssnr.bin)",
                            L"310.9.16 \u00b7 small (255 weights, dlssnr-small.bin)"},
                           L"neural.tip.mz_network",right,360);
         // The two sliders the runtime has and the add-on does not.
-        CreateAdjustmentRow(h,IDC_NS_MZ_MAXRATIO,L"neural.settings.mz_maxratio",222+top,L"neural.tip.mz_maxratio",0,right,true,240);
-        CreateAdjustmentRow(h,IDC_NS_MZ_HISTORY,L"neural.settings.mz_history",260+top,L"neural.tip.mz_history",0,right,true,240);
-        CreateNeuralCheck(h,IDC_NS_MZ_APPLY,L"neural.settings.mz_apply",12+right,296+top,300,L"neural.tip.mz_apply");
-        CreateNeuralCheck(h,IDC_NS_MZ_PREPROCESS,L"neural.settings.mz_preprocess",12+right,320+top,330,L"neural.tip.mz_preprocess");
-        CreateNeuralCheck(h,IDC_NS_MZ_INT4,L"neural.settings.mz_int4",12+right,344+top,330,L"neural.tip.mz_int4");
-        CreateSettingsGroupHeading(h,L"neural.settings.group_guides",370+top,right,400);
-        CreateNeuralCheck(h,IDC_NS_GUIDE_MV,L"neural.settings.guide_mv",132+right,396+top,116,L"neural.tip.guide_mv");
-        CreateNeuralCheck(h,IDC_NS_GUIDE_DEPTH,L"neural.settings.guide_depth",252+right,396+top,80,L"neural.tip.guide_depth");
+        CreateAdjustmentRow(h,IDC_NS_MZ_MAXRATIO,L"neural.settings.mz_maxratio",154+top,L"neural.tip.mz_maxratio",0,right,true,240);
+        CreateAdjustmentRow(h,IDC_NS_MZ_HISTORY,L"neural.settings.mz_history",192+top,L"neural.tip.mz_history",0,right,true,240);
+        CreateNeuralCheck(h,IDC_NS_MZ_APPLY,L"neural.settings.mz_apply",12+right,228+top,300,L"neural.tip.mz_apply");
+        CreateNeuralCheck(h,IDC_NS_MZ_PREPROCESS,L"neural.settings.mz_preprocess",12+right,252+top,330,L"neural.tip.mz_preprocess");
+        CreateNeuralCheck(h,IDC_NS_MZ_INT4,L"neural.settings.mz_int4",12+right,276+top,330,L"neural.tip.mz_int4");
+        CreateSettingsGroupHeading(h,L"neural.settings.group_guides",302+top,right,400);
+        CreateNeuralCheck(h,IDC_NS_GUIDE_MV,L"neural.settings.guide_mv",132+right,328+top,116,L"neural.tip.guide_mv");
+        CreateNeuralCheck(h,IDC_NS_GUIDE_DEPTH,L"neural.settings.guide_depth",252+right,328+top,80,L"neural.tip.guide_depth");
+    }
+
+    // The AMD lmxxf runtime's right column. Same two doors as Mochizuki's -
+    // the RenoDX row and the Neural passes row - with the pass ladder and its
+    // stacking switches on the passes page. RenoDX is one of the Mochizuki
+    // package's controls, so on this runtime its row stays visible but greyed
+    // beside the line that says which runtime has it.
+    void BuildLmxxfCostGroup(HWND h,int top,int right){
+        CreateSettingsGroupHeading(h,L"neural.settings.group_cost",12+top,right,400);
+        CreateNeuralCheck(h,IDC_NS_RENODX,L"neural.settings.renodx",12+right,38+top,300,L"neural.tip.renodx.lmxxf");
+        {
+            HWND button=DialogControl(h,L"BUTTON",T(L"neural.settings.renodx_open").c_str(),
+                WS_TABSTOP|BS_OWNERDRAW,332+right,36+top,168,26,IDC_NS_RENODX_SETTINGS);
+            AddTip(h,button,L"neural.tip.renodx.lmxxf");
+        }
+        DialogControl(h,L"STATIC",T(L"neural.settings.renodx_unsupported").c_str(),SS_LEFT,12+right,66+top,460,20,0);
+        {
+            HWND label=DialogControl(h,L"STATIC",T(L"neural.settings.passes").c_str(),SS_LEFT,12+right,103+top,300,20,0);
+            AddTip(h,label,L"neural.tip.passespage_open_lmxxf");
+            HWND button=DialogControl(h,L"BUTTON",T(L"neural.settings.mz_passes_open").c_str(),
+                WS_TABSTOP|BS_OWNERDRAW,332+right,100+top,168,26,IDC_NS_MZ_PASSES_SETTINGS);
+            AddTip(h,button,L"neural.tip.passespage_open_lmxxf");
+        }
+        CreateSettingsGroupHeading(h,L"neural.settings.group_guides",136+top,right,400);
+        CreateNeuralCheck(h,IDC_NS_GUIDE_MV,L"neural.settings.guide_mv",132+right,162+top,116,L"neural.tip.guide_mv");
+        CreateNeuralCheck(h,IDC_NS_GUIDE_DEPTH,L"neural.settings.guide_depth",252+right,162+top,80,L"neural.tip.guide_depth");
+        CreateSettingsGroupHeading(h,L"neural.settings.group_temporal",200+top,right,400);
+        {
+            const std::wstring cuts[]={T(L"neural.scene_cuts.default"),T(L"neural.scene_cuts.more"),
+                                       T(L"neural.scene_cuts.less"),T(L"neural.scene_cuts.off")};
+            CreateNeuralCombo(h,IDC_NS_SCENE_CUTS,L"neural.settings.scene_cuts",228+top,
+                              {cuts[0].c_str(),cuts[1].c_str(),cuts[2].c_str(),cuts[3].c_str()},L"neural.tip.scene_cuts",right,300);
+            const std::wstring stability[]={
+                T(L"neural.stability.off.amd"),
+                T(L"neural.stability.low"),T(L"neural.stability.medium"),T(L"neural.stability.high")};
+            CreateNeuralCombo(h,IDC_NS_STABILITY,L"neural.settings.stability",262+top,
+                              {stability[0].c_str(),stability[1].c_str(),stability[2].c_str(),stability[3].c_str()},
+                              L"neural.tip.stability.amd",right,300);
+        }
     }
 
     void BuildNeuralSettingControls(HWND h){
@@ -8986,85 +9128,62 @@ private:
         // Mochizuki, and its highlight guard and bypass have none on lmxxf.
         const bool mochizukiColumns = m_opt.neuralBackend==NeuralBackend::Amd&&
                                       m_amdNrRuntime==AmdNrRuntime::Mochizuki;
+        const bool amdBackend=m_opt.neuralBackend==NeuralBackend::Amd;
         if(mochizukiColumns){
             BuildMochizukiCostGroup(h,top,right);
+        }else if(amdBackend){
+            BuildLmxxfCostGroup(h,top,right);
         }else{
-        // Stacking, which arrived with RenoDX 6.x. Its own group because it
-        // costs render time rather than changing the model's look: a second
-        // pass adds 89 % model GPU time per frame (knobs-upper-20261003).
+        // NVIDIA keeps its inline ladder and stacking switches: the passes
+        // page, and the RenoDX row beside it, are the two AMD panels' doors.
         CreateSettingsGroupHeading(h,L"neural.settings.group_cost",12+top,right,400);
-        // One ladder, two spellings of the one runtime key. On AMD the rungs
-        // are the runtime's own F9 cycle - 0.5 is the 0.44 Small model (31
-        // blocks, measured 5.554 ms/frame at the 1080 tier against 6.559 for
-        // the Original, a differently trained network whose output changes),
-        // and 1/2/3 stack the Original 71-block model. 4 is not offered: the
-        // runtime reads an unknown count as 0.5, which would silently hand the
-        // Small model to someone who asked for four passes. NVIDIA keeps the
-        // add-on's own ladder, which still stacks to four.
-        if(m_opt.neuralBackend==NeuralBackend::Amd){
-            CreateNeuralCombo(h,IDC_NS_PASSES,L"neural.settings.passes",40+top,
-                              {L"Small \u00b7 0.5\u00d7 (31 blocks)",L"1 (single pass)",L"2 passes",L"3 passes"},
-                              L"neural.tip.passes",right,300);
-        } else {
-            CreateNeuralCombo(h,IDC_NS_PASSES,L"neural.settings.passes",40+top,
-                              {L"1 (single pass)",L"2 passes",L"3 passes",L"4 passes"},
-                              L"neural.tip.passes",right,300);
-        }
-        CreateNeuralCheck(h,IDC_NS_SKIN_PROTECT,L"neural.settings.skin_protect",12+right,74+top,116,L"neural.tip.skin_protect");
-        CreateNeuralCheck(h,IDC_NS_CHAINED,L"neural.settings.chained",132+right,74+top,224,L"neural.tip.chained");
-        // Its own row, below the other two: the stacking group's row is full
-        // (skin 12+right..132+right+116, chained ..+224, ends 804 of the 880
-        // the dialog is wide) and a third box on it was drawn off the window.
-        CreateNeuralCheck(h,IDC_NS_MP_PREDICT,L"neural.settings.mp_predict",12+right,96+top,200,L"neural.tip.mp_predict");
-        CreateNeuralCombo(h,IDC_NS_MP_SKIP,L"neural.settings.mp_skip",96+top,{L"Off",L"Skip ViT + C512"},L"neural.tip.mp_skip",212+right,280);
-        // The runtime's own temporal mode, in this group because it is the one
-        // setting here that decides which network runs rather than how much the
-        // run costs: an active mode requires the Original model, so the Small
-        // rung above and this one are two spellings of the same choice. The
-        // panel owns the key - it used to be a hand edit in the runtime's file,
-        // where it silently outranked whatever the pass ladder asked for.
-        if(m_opt.neuralBackend==NeuralBackend::Amd)
-            CreateNeuralCombo(h,IDC_NS_TEMPORAL_MODE,L"neural.settings.temporal_mode",118+top,
-                              {L"Off",L"Fast history",L"Low-frequency EMA",L"Low-frequency + detail"},
-                              L"neural.tip.temporal_mode",right,300);
-        CreateSettingsGroupHeading(h,L"neural.settings.group_guides",138+top,right,400);
-        CreateNeuralCheck(h,IDC_NS_GUIDE_MV,L"neural.settings.guide_mv",132+right,164+top,116,L"neural.tip.guide_mv");
-        CreateNeuralCheck(h,IDC_NS_GUIDE_DEPTH,L"neural.settings.guide_depth",252+right,164+top,80,L"neural.tip.guide_depth");
+        // The add-on's own ladder, which still stacks to four.
+        CreateNeuralCombo(h,IDC_NS_PASSES,L"neural.settings.passes",40+top,
+                          {L"1 (single pass)",L"2 passes",L"3 passes",L"4 passes"},
+                          L"neural.tip.passes",right,300);
+        // Rows laid out inside the right column's 492 units (12+right .. 1024):
+        // the two check boxes share a row, Predict and Later passes the next
+        // (Later passes' combo right-aligned to the column edge), twelve units
+        // clear of Predict's box.
+        CreateNeuralCheck(h,IDC_NS_SKIN_PROTECT,L"neural.settings.skin_protect",12+right,72+top,236,L"neural.tip.skin_protect");
+        CreateNeuralCheck(h,IDC_NS_CHAINED,L"neural.settings.chained",260+right,72+top,240,L"neural.tip.chained");
+        CreateNeuralCheck(h,IDC_NS_MP_PREDICT,L"neural.settings.mp_predict",12+right,100+top,200,L"neural.tip.mp_predict");
+        CreateNeuralCombo(h,IDC_NS_MP_SKIP,L"neural.settings.mp_skip",100+top,{L"Off",L"Skip ViT + C512"},L"neural.tip.mp_skip",right+208,164);
+        const int guideBase=140+top;
+        CreateSettingsGroupHeading(h,L"neural.settings.group_guides",guideBase,right,400);
+        CreateNeuralCheck(h,IDC_NS_GUIDE_MV,L"neural.settings.guide_mv",132+right,guideBase+26,116,L"neural.tip.guide_mv");
+        CreateNeuralCheck(h,IDC_NS_GUIDE_DEPTH,L"neural.settings.guide_depth",252+right,guideBase+26,80,L"neural.tip.guide_depth");
         // What the render does across time rather than to one frame: when a cut
         // resets the history. A ladder, not a slider - every rung is a measured
         // point (SceneCut.h), and Default is the one labelled recommended.
-        CreateSettingsGroupHeading(h,L"neural.settings.group_temporal",202+top,right,400);
+        CreateSettingsGroupHeading(h,L"neural.settings.group_temporal",guideBase+64,right,400);
         {
             const std::wstring cuts[]={T(L"neural.scene_cuts.default"),T(L"neural.scene_cuts.more"),
                                        T(L"neural.scene_cuts.less"),T(L"neural.scene_cuts.off")};
-            CreateNeuralCombo(h,IDC_NS_SCENE_CUTS,L"neural.settings.scene_cuts",230+top,
+            CreateNeuralCombo(h,IDC_NS_SCENE_CUTS,L"neural.settings.scene_cuts",guideBase+92,
                               {cuts[0].c_str(),cuts[1].c_str(),cuts[2].c_str(),cuts[3].c_str()},L"neural.tip.scene_cuts",right,300);
-            // A ladder with Off first and the default, for the reason the policy
-            // header gives: it trades detail in motion for steadiness, and a
-            // default never moves down a ladder to buy something else.
-            // "Off" is the default on one backend and not the other, and the
-            // caption says which: NVIDIA's ladder is opt-in until a comparison
-            // says otherwise, while on AMD Off is the arm that flickers
-            // (AmdLmxxfPolicy.h). The rung names are the same four words the log
-            // and the receipt use, so a value reads the same in all three places.
-            const bool amdStability=m_opt.neuralBackend==NeuralBackend::Amd;
+            // "Off" is the default on one backend and not the other: NVIDIA's
+            // ladder is opt-in until a comparison says otherwise, while on AMD
+            // Off is the arm that flickers (AmdLmxxfPolicy.h). The rung names
+            // are the same four words the log and the receipt use.
             const std::wstring stability[]={
-                T(amdStability?L"neural.stability.off.amd":L"neural.stability.off"),
+                T(L"neural.stability.off"),
                 T(L"neural.stability.low"),T(L"neural.stability.medium"),T(L"neural.stability.high")};
-            CreateNeuralCombo(h,IDC_NS_STABILITY,L"neural.settings.stability",264+top,
+            CreateNeuralCombo(h,IDC_NS_STABILITY,L"neural.settings.stability",guideBase+126,
                               {stability[0].c_str(),stability[1].c_str(),stability[2].c_str(),stability[3].c_str()},
-                              amdStability?L"neural.tip.stability.amd":L"neural.tip.stability",right,300);
+                              L"neural.tip.stability",right,300);
         }
         }
         // What Apply will do to the picture on screen right now (issue #15:
         // "the settings do not apply" was partly a picture nobody said was the
         // previous render), then what kind of setting these are.
-        // The Mochizuki panel is one row taller than lmxxf's - the two one-click
-        // looks for the later passes - so the note and the button row move down
-        // with it, and NeuralPanelHeight() grows to match.
-        // Mochizuki's column gained one row (the RenoDX on/off hint) on top of
-        // the two one-click looks, so the note and button row move down with it.
-        const int drop=mochizukiColumns?82:0;
+        // The Mochizuki column still ends one row below lmxxf's even after the
+        // passes ladder and the two one-click looks moved to their own page:
+        // it carries the RenoDX row and the door to that page under the
+        // heading, so the state line, note and button row move down with it and
+        // NeuralPanelHeight() grows to match. The 32 is what keeps the guides
+        // row (ending at 396) clear of the state static at 372+drop.
+        const int drop=mochizukiColumns?32:0;
         DialogControl(h,L"STATIC",L"",SS_LEFT|SS_NOPREFIX,16,372+drop,1008,20,IDC_NS_STATE,DialogAnchor::StretchNote);
         DialogControl(h,L"STATIC",T(L"neural.settings.note").c_str(),SS_LEFT,16,396+drop,1008,38,0,DialogAnchor::StretchNote);
         HWND adjust=DialogControl(h,L"BUTTON",T(L"neural.settings.open_adjustments").c_str(),WS_TABSTOP|BS_OWNERDRAW,16,442+drop,170,30,IDC_NS_OPEN_ADJUST,DialogAnchor::BottomLeft);
@@ -9077,15 +9196,12 @@ private:
     }
 
     static constexpr int kNeuralDesignW=1040,kNeuralDesignH=486;
-    // Mochizuki's column is one row taller than lmxxf's (the two one-click
-    // looks), so the window is too, and everything below that row moves with
-    // it. Everything that asks for the panel's size goes through here.
+    // Mochizuki's column ends one row below lmxxf's, so the window grows by
+    // that row and everything below it moves with it. Everything that asks for
+    // the panel's size goes through here.
     int NeuralPanelHeight() const {
-        // Mochizuki's column is three rows taller than lmxxf's: the two one-click
-        // looks plus the RenoDX on/off hint. Everything that asks for the panel's
-        // size goes through here.
         return (m_opt.neuralBackend==NeuralBackend::Amd&&m_amdNrRuntime==AmdNrRuntime::Mochizuki)
-                   ?kNeuralDesignH+82:kNeuralDesignH;
+                   ?kNeuralDesignH+32:kNeuralDesignH;
     }
 
     // Playback takes it on the next frame (the renderer reads it per frame, and a
@@ -9122,16 +9238,53 @@ private:
     // applies a change, including the paused re-render that lets the picture
     // answer rather than the label.
     void ApplyNeuralPreset(size_t index){
-        if(index>=neural_presets::kPresetCount)return;
-        const NeuralSettings wanted=neural_presets::kPresets[index].settings;
+        using namespace neural_presets;
+        if(index>=kPresetCount)return;
+        const Preset& preset=kPresets[index];
+        // The two RenoDX presets turn the AMD Mochizuki route on and write its
+        // layer; on another backend or runtime they are a click that changes
+        // nothing, which the menu greys out and this refuses.
+        if(preset.renoDxRoute&&(m_opt.neuralBackend!=NeuralBackend::Amd||m_amdNrRuntime!=AmdNrRuntime::Mochizuki)){
+            LOG("Neural preset \""<<std::string(preset.key)<<"\" needs the AMD Mochizuki runtime; ignored.");
+            if(m_neuralWnd&&IsWindow(m_neuralWnd))SyncNeuralPresetControls(m_neuralWnd);
+            SyncFeatureMenuState();
+            return;
+        }
         m_lastNeuralPreset=index;
-        if(m_neuralSettings==wanted){SyncFeatureMenuState();return;}
-        m_neuralSettings=wanted;
-        LOG("Neural preset \""<<std::string(neural_presets::kPresets[index].key)
+        // The whole recipe is the preset: NeuralSettings alone for the four
+        // NVIDIA look presets; the route, the [RenoDX] layer knobs and the look
+        // overrides too for the RenoDX ones (rdx-01 / rdx-03).
+        if(PresetMatches(preset,m_neuralSettings,m_renoDx,m_mochizuki)){SyncFeatureMenuState();return;}
+        m_neuralSettings=preset.settings;
+        if(preset.renoDxRoute){
+            m_renoDx=PresetRenoDx(preset);
+            // Replace the preset-owned look pairs in memory and in the saved
+            // MochizukiOverride line (any other hand-written pair survives).
+            // Without the line, a restart would read the route and [RenoDX] but
+            // lose the ten stage-level pairs that are half of the look.
+            std::erase_if(m_mochizuki.overrides,[](const auto& entry){return IsRenoDxPresetOverrideKey(entry.first);});
+            for(auto& entry:ParseRenoDxPresetOverrides(preset.renoDxOverride))m_mochizuki.overrides.push_back(std::move(entry));
+            PersistMochizukiOverride(preset.renoDxOverride);
+        }
+        LOG("Neural preset \""<<std::string(preset.key)
             <<"\" applied: "<<CanonicalNeuralSettings(m_neuralSettings));
         if(m_neuralWnd&&IsWindow(m_neuralWnd))SyncNeuralSettingControls(m_neuralWnd);
-        SaveVideoSettings();
-        SchedulePausedSettingsPreview();
+        if(m_passesPageWnd&&IsWindow(m_passesPageWnd))SyncPassesPageControls(m_passesPageWnd);
+        if(preset.renoDxRoute&&m_renoWnd&&IsWindow(m_renoWnd)){
+            m_renoWorking=m_renoDx;
+            SyncRenoDxControls(m_renoWnd);
+            UpdateRenoRouteNote(m_renoWnd);
+        }
+        if(preset.renoDxRoute){
+            // A RenoDX preset moves the route and the layer's own knobs, which a
+            // live session reads only when it builds its network: the same Apply
+            // the dialog's button runs, so the active session restarts at the
+            // playhead (and a paused frame re-previews).
+            ApplyNeuralSettings();
+        }else{
+            SaveVideoSettings();
+            SchedulePausedSettingsPreview();
+        }
         SyncFeatureMenuState();
     }
 
@@ -9148,6 +9301,15 @@ private:
     // style it started with, like every other neural setting.
     void SetAmdStyle(uint32_t style){
         style=amd_lmxxf::NormalizedAmdStyle(style);
+        // The menu greys these rows under the RenoDX route; a keyboard or
+        // programmatic route here must not be braver than the menu. There the
+        // pass style is reno_style (MochizukiOverride) and the runtime never reads
+        // DLSS5_STYLE, so writing it would only flip the preset match to Custom.
+        if(m_opt.neuralBackend==NeuralBackend::Amd&&m_amdNrRuntime==AmdNrRuntime::Mochizuki&&
+           m_neuralSettings.route==1){
+            LOG("AMD neural style "<<style<<" ignored: the RenoDX route sets the pass style (reno_style).");
+            SyncFeatureMenuState();return;
+        }
         if(style==m_amdStyle){SyncFeatureMenuState();return;}
         m_amdStyle=style;
         // The neural settings panel's Style row is this same knob (see
@@ -9188,6 +9350,9 @@ private:
         const bool hadPanel=m_neuralWnd&&IsWindow(m_neuralWnd)&&
                             GetWindowRect(m_neuralWnd,&panelRect)!=FALSE;
         if(m_neuralWnd&&IsWindow(m_neuralWnd))DestroyWindow(m_neuralWnd);
+        // The passes page belongs to Mochizuki's ladder; leaving it up on the
+        // other runtime would show a combo that runtime never reads.
+        if(m_passesPageWnd&&IsWindow(m_passesPageWnd))DestroyWindow(m_passesPageWnd);
         m_amdNrRuntime=runtime;
         LOG("AMD neural runtime set to "<<AmdNrRuntimeName(runtime)<<" (was "<<AmdNrRuntimeName(previous)<<").");
         SaveVideoSettings();
@@ -9480,10 +9645,8 @@ private:
                 // one-click presets are their own buttons; Reset is not one.
                 ApplyLiveGuideControls();SyncNeuralSettingControls(h);SaveVideoSettings();SchedulePausedSettingsPreview();return 0;}
             if(id==IDC_NS_APPLY){ApplyNeuralSettings();return 0;}
-            if(id==IDC_NS_MZ_PASSES&&code==BN_CLICKED){ShowMochizukiPassSettings();return 0;}
+            if(id==IDC_NS_MZ_PASSES_SETTINGS&&code==BN_CLICKED){ShowPassesPage();return 0;}
             if(id==IDC_NS_RENODX_SETTINGS&&code==BN_CLICKED){ShowRenoDxSettings();return 0;}
-            if((id==IDC_NS_MZ_PASS2_PRESET||id==IDC_NS_MZ_PASS3_PRESET)&&code==BN_CLICKED){
-                ApplyLaterPassPreset(id==IDC_NS_MZ_PASS3_PRESET?3:2);return 0;}
             if(id==IDC_NS_CLOSE){DestroyWindow(h);return 0;}
             if(id==IDC_NS_OPEN_ADJUST&&code==BN_CLICKED){ShowAdjustments();return 0;}
             // Picking a preset writes its values into the controls, as the menu
@@ -9640,6 +9803,16 @@ private:
     // double-graded default (0.955). Every field is written, so a value the
     // dialog left behind cannot survive a click.
     void ApplyLaterPassPreset(int pass){
+        // The buttons sit on the passes page and are greyed under the RenoDX
+        // route, where the runtime builds its network for one pass; a keyboard
+        // or test that reaches here anyway must not be braver than the page.
+        const bool renoDxRoute=m_opt.neuralBackend==NeuralBackend::Amd&&
+                               m_amdNrRuntime==AmdNrRuntime::Mochizuki&&m_neuralSettings.route==1;
+        if(renoDxRoute){
+            LOG("Mochizuki pass "<<pass<<" preset ignored: the RenoDX route runs the network once.");
+            if(m_passesPageWnd&&IsWindow(m_passesPageWnd))SyncPassesPageControls(m_passesPageWnd);
+            return;
+        }
         const bool third=pass>=3;
         const MochizukiPassOptions look=LaterPassLook(third?0.50f:1.00f);
         (third?m_mochizuki.pass3:m_mochizuki.pass2)=look;
@@ -9648,7 +9821,11 @@ private:
         m_neuralSettings.passes=std::max(m_neuralSettings.passes,third?3:2);
         LOG("Mochizuki pass "<<pass<<" preset: standard look, intensity "
             <<(third?0.50f:1.00f)<<", follow off, ladder now "<<m_neuralSettings.passes);
+        // Sync the pages that show the ladder before the per-pass window: the
+        // page's sync closes a per-pass window built for the old count.
+        if(m_passesPageWnd&&IsWindow(m_passesPageWnd))SyncPassesPageControls(m_passesPageWnd);
         if(m_passWnd&&IsWindow(m_passWnd))SyncPassSettingControls(m_passWnd);
+        if(m_neuralWnd&&IsWindow(m_neuralWnd))SyncNeuralSettingControls(m_neuralWnd);
         ApplyNeuralSettings();
     }
 
@@ -9803,6 +9980,258 @@ private:
         if(m==WM_NCCREATE){auto* cs=reinterpret_cast<CREATESTRUCTW*>(l);a=static_cast<PlayerApp*>(cs->lpCreateParams);SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(a));}
         else a=reinterpret_cast<PlayerApp*>(GetWindowLongPtrW(h,GWLP_USERDATA));
         return a?a->PassWndProc(h,m,w,l):DefWindowProcW(h,m,w,l);
+    }
+
+    // ---- Passes page -------------------------------------------------------
+    //
+    // The neural pass ladder in a tool window of its own, opened from a door in
+    // the right column beside the RenoDX one, so every AMD panel carries the
+    // same two doors (RenoDX 设置 / Neural passes). The page adapts to the
+    // selected runtime, because the two AMD runtimes ladder differently:
+    //   Mochizuki - 1..3 passes, the per-pass door and the two one-click
+    //               later-pass looks; the hint about the RenoDX route sits on top.
+    //   lmxxf     - the runtime's own F9 ladder (Small 0.5x, 1, 2, 3) plus the
+    //               stacking switches the panel used to carry inline: Keep skin
+    //               tones, Keep temporal history per pass, Predict third pass,
+    //               Later passes (skip) and Temporal mode.
+    // The page edits the live settings the way the per-pass window does: Apply
+    // commits and re-renders, Close saves, Reset returns this page's controls to
+    // the runtime's defaults. On Mochizuki the one-click looks still apply
+    // immediately, as they always did.
+    static constexpr int kPassesPageDesignW=486,kPassesPageDesignH=216,kPassesPageDesignHLmxxf=236;
+
+    bool MochizukiRuntime()const{
+        return m_opt.neuralBackend==NeuralBackend::Amd&&m_amdNrRuntime==AmdNrRuntime::Mochizuki;
+    }
+    bool MochizukiRenoDxRoute()const{
+        return MochizukiRuntime()&&m_neuralSettings.route==1;
+    }
+    int PassesPageHeight()const{return MochizukiRuntime()?kPassesPageDesignH:kPassesPageDesignHLmxxf;}
+
+    void ShowPassesPage(){
+        if(m_passesPageWnd&&IsWindow(m_passesPageWnd)){ShowWindow(m_passesPageWnd,SW_SHOWNORMAL);SetForegroundWindow(m_passesPageWnd);return;}
+        static constexpr const wchar_t* kClassName=L"DLSSVideoPassesPageClassV1";
+        WNDCLASSW n{};n.lpfnWndProc=PassesPageWndProcStatic;n.hInstance=GetModuleHandleW(nullptr);n.lpszClassName=kClassName;n.hCursor=LoadCursor(nullptr,IDC_ARROW);n.hbrBackground=DarkDialogBrush();
+        if(!RegisterClassW(&n)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
+        constexpr DWORD style=(WS_OVERLAPPEDWINDOW&~WS_MAXIMIZEBOX)|WS_VISIBLE;
+        const RECT wr=SettingsWindowRect(kPassesPageDesignW,PassesPageHeight(),style,WS_EX_TOOLWINDOW,ActiveWindowDpi(m_hwnd));
+        const int w=int(wr.right-wr.left),h=int(wr.bottom-wr.top);
+        RECT pr{};GetWindowRect(m_hwnd,&pr);const int pw=int(pr.right-pr.left),ph=int(pr.bottom-pr.top);int x=int(pr.left)+std::max(0,(pw-w)/2),y=int(pr.top)+std::max(0,(ph-h)/2);
+        const std::wstring title=T(MochizukiRuntime()?L"neural.mzpasses.title":L"neural.passespage.title_lmxxf");
+        m_passesPageWnd=CreateWindowExW(WS_EX_TOOLWINDOW,kClassName,title.c_str(),
+            style,x,y,w,h,m_hwnd,nullptr,GetModuleHandleW(nullptr),this);
+    }
+
+    // Reads the lmxxf page's controls back into the same five places the old
+    // inline panel controls wrote: m_amdSmallModel / m_neuralSettings.passes,
+    // chainedHistory, the three stacking switches and the temporal mode.
+    void ReadLmxxfPassControls(HWND h){
+        const auto sel=[&](int id,int fallback)->int{
+            HWND combo=GetDlgItem(h,id);
+            const int index=combo?int(SendMessageW(combo,CB_GETCURSEL,0,0)):CB_ERR;
+            return index==CB_ERR?fallback:index;
+        };
+        if(HWND combo=GetDlgItem(h,IDC_NS_PASSES)){
+            const int index=int(SendMessageW(combo,CB_GETCURSEL,0,0));
+            if(index!=CB_ERR){
+                // Index 0 is the Small model, above it the Original ladder's
+                // 1..3 passes: the same spelling the panel read before.
+                m_amdSmallModel=index<=0;
+                m_neuralSettings.passes=m_amdSmallModel?1u:static_cast<uint32_t>(std::clamp(index,1,3));
+            }
+        }
+        if(HWND box=GetDlgItem(h,IDC_NS_CHAINED))m_neuralSettings.chainedHistory=CheckBoxState(box);
+        if(HWND box=GetDlgItem(h,IDC_NS_SKIN_PROTECT))m_amdSkinProtect=CheckBoxState(box);
+        if(HWND box=GetDlgItem(h,IDC_NS_MP_PREDICT))m_amdMultiPassPredict=CheckBoxState(box);
+        m_amdMultiPassSkip=sel(IDC_NS_MP_SKIP,m_amdMultiPassSkip?1:0)!=0;
+        m_amdTemporalMode=amd_lmxxf::NormalizedAmdTemporalMode(
+            static_cast<uint32_t>(sel(IDC_NS_TEMPORAL_MODE,static_cast<int>(m_amdTemporalMode))));
+    }
+
+    // The page mirrors whichever runtime is selected. Under RenoDX the
+    // Mochizuki ladder reads one pass and its four controls are greyed, the
+    // runtime building its network for a single pass; on lmxxf the ladder and
+    // stacking switches grey by the same rules the inline controls followed
+    // (chained/skin/skip above one pass, predict at three passes, temporal mode
+    // only at one Original pass).
+    void SyncPassesPageControls(HWND h){
+        if(!h||!IsWindow(h))return;
+        if(!MochizukiRuntime()){
+            const int passes=m_amdSmallModel?1:std::clamp(static_cast<int>(m_neuralSettings.passes),1,3);
+            const auto select=[&](int id,int index){if(HWND combo=GetDlgItem(h,id))SendMessageW(combo,CB_SETCURSEL,static_cast<WPARAM>(index),0);};
+            const auto check=[&](int id,bool on){SetCheckBoxState(GetDlgItem(h,id),on);};
+            select(IDC_NS_PASSES,m_amdSmallModel?0:std::clamp(static_cast<int>(m_neuralSettings.passes),1,3));
+            select(IDC_NS_MP_SKIP,m_amdMultiPassSkip?1:0);
+            select(IDC_NS_TEMPORAL_MODE,static_cast<int>(amd_lmxxf::NormalizedAmdTemporalMode(m_amdTemporalMode)));
+            check(IDC_NS_SKIN_PROTECT,m_amdSkinProtect);
+            check(IDC_NS_CHAINED,m_neuralSettings.chainedHistory);
+            check(IDC_NS_MP_PREDICT,m_amdMultiPassPredict);
+            if(HWND control=GetDlgItem(h,IDC_NS_CHAINED))EnableWindow(control,passes>1);
+            if(HWND control=GetDlgItem(h,IDC_NS_SKIN_PROTECT))EnableWindow(control,passes>1);
+            if(HWND control=GetDlgItem(h,IDC_NS_MP_PREDICT))EnableWindow(control,passes==3);
+            if(HWND control=GetDlgItem(h,IDC_NS_MP_SKIP))EnableWindow(control,passes>1);
+            if(HWND control=GetDlgItem(h,IDC_NS_TEMPORAL_MODE))EnableWindow(control,AmdTemporalModeCanRun());
+            return;
+        }
+        const bool renoDxRoute=MochizukiRenoDxRoute();
+        const int passes=renoDxRoute?1:std::clamp(static_cast<int>(m_neuralSettings.passes),1,3);
+        if(HWND combo=GetDlgItem(h,IDC_NS_PASSES))
+            SendMessageW(combo,CB_SETCURSEL,static_cast<WPARAM>(passes-1),0);
+        // UpdatePerPassDoor reads the combo first, so the selection above has
+        // to land before it runs: the door and a per-pass window built for the
+        // previous rung follow the ladder in the same pass.
+        UpdatePerPassDoor(h);
+        for(const int id:{IDC_NS_PASSES,IDC_NS_MZ_PASSES,IDC_NS_MZ_PASS2_PRESET,IDC_NS_MZ_PASS3_PRESET})
+            if(HWND control=GetDlgItem(h,id))EnableWindow(control,!renoDxRoute);
+    }
+
+    void BuildMochizukiPassesPageBody(HWND h){
+        CreateSettingsGroupHeading(h,L"neural.mzpasses.group",12);
+        // The one line the page owes its reader: under the RenoDX route these
+        // knobs are not read by the render, which is why they grey out there.
+        DialogControl(h,L"STATIC",T(L"neural.settings.renodx_hint").c_str(),SS_LEFT,16,34,454,20,0);
+        CreateNeuralCombo(h,IDC_NS_PASSES,L"neural.settings.passes",68,
+                          {L"1 (single pass)",L"2 passes",L"3 passes"},L"neural.tip.passes",0,170);
+        // Right of the ladder, because it is the same question: the count picks
+        // how many passes run, this opens the look for the later ones. One door
+        // for both: the dialog it opens shows one column at two passes and two
+        // at three, so there is nothing to choose before opening it.
+        {
+            HWND passes=DialogControl(h,L"BUTTON",T(L"neural.settings.mz_passes").c_str(),WS_TABSTOP|BS_OWNERDRAW,
+                                      316,66,150,26,IDC_NS_MZ_PASSES);
+            AddTip(h,passes,L"neural.tip.mz_passes");
+        }
+        // One click each. Not a dropdown: there is no choice to make - it is
+        // "give this pass the look that measured best at its depth", and every
+        // value is written at once (docs 15.8).
+        CreateSettingsGroupHeading(h,L"neural.settings.group_later_passes",104);
+        {
+            const auto preset=[&](int id,const wchar_t* label,const wchar_t* tip,int x){
+                if(HWND button=DialogControl(h,L"BUTTON",T(label).c_str(),WS_TABSTOP|BS_OWNERDRAW,
+                                             x,128,219,26,id))
+                    AddTip(h,button,tip);
+            };
+            preset(IDC_NS_MZ_PASS2_PRESET,L"neural.settings.mz_pass2_preset",
+                   L"neural.tip.mz_pass2_preset",16);
+            preset(IDC_NS_MZ_PASS3_PRESET,L"neural.settings.mz_pass3_preset",
+                   L"neural.tip.mz_pass3_preset",251);
+        }
+        DialogButton(h,L"neural.settings.reset",IDC_MZP_RESET,196,172,86,30);
+        DialogButton(h,L"neural.settings.apply",IDC_MZP_APPLY,290,172,86,30,true);
+        DialogButton(h,L"neural.settings.close",IDC_MZP_CLOSE,384,172,86,30);
+    }
+
+    // lmxxf: the ladder climbs the runtime's own F9 rungs (Small 0.5x first,
+    // then the Original's 1..3) and the stacking switches sit one row each
+    // under it, the same rules and defaults the inline panel controls had.
+    void BuildLmxxfPassesPageBody(HWND h){
+        CreateSettingsGroupHeading(h,L"neural.passespage.group_lmxxf",12);
+        CreateNeuralCombo(h,IDC_NS_PASSES,L"neural.settings.passes",40,
+                          {L"Small \u00b7 0.5\u00d7 (31 blocks)",L"1 (single pass)",L"2 passes",L"3 passes"},
+                          L"neural.tip.passes",0,300);
+        CreateNeuralCheck(h,IDC_NS_SKIN_PROTECT,L"neural.settings.skin_protect",16,74,220,L"neural.tip.skin_protect");
+        CreateNeuralCheck(h,IDC_NS_CHAINED,L"neural.settings.chained",244,74,226,L"neural.tip.chained");
+        CreateNeuralCheck(h,IDC_NS_MP_PREDICT,L"neural.settings.mp_predict",16,100,236,L"neural.tip.mp_predict");
+        CreateNeuralCombo(h,IDC_NS_MP_SKIP,L"neural.settings.mp_skip",126,{L"Off",L"Skip ViT + C512"},L"neural.tip.mp_skip",0,300);
+        CreateNeuralCombo(h,IDC_NS_TEMPORAL_MODE,L"neural.settings.temporal_mode",152,
+                          {L"Off",L"Fast history",L"Low-frequency EMA",L"Low-frequency + detail"},
+                          L"neural.tip.temporal_mode",0,300);
+        DialogButton(h,L"neural.settings.reset",IDC_MZP_RESET,196,190,86,30);
+        DialogButton(h,L"neural.settings.apply",IDC_MZP_APPLY,290,190,86,30,true);
+        DialogButton(h,L"neural.settings.close",IDC_MZP_CLOSE,384,190,86,30);
+    }
+
+    void BuildPassesPageControls(HWND h){
+        if(MochizukiRuntime())BuildMochizukiPassesPageBody(h);
+        else BuildLmxxfPassesPageBody(h);
+        SyncPassesPageControls(h);
+        CaptureSettingsDesignLayout(h);
+    }
+
+    LRESULT PassesPageWndProc(HWND h,UINT m,WPARAM w,LPARAM l){
+        if(LRESULT result=0;SettingsDialogChrome(h,m,w,l,result))return result;
+        switch(m){
+        case WM_CREATE:ApplyDarkTitleBar(h);BuildPassesPageControls(h);return 0;
+        case WM_GETMINMAXINFO:{
+            const RECT wr=SettingsWindowRect(kPassesPageDesignW,PassesPageHeight(),DWORD(GetWindowLongPtrW(h,GWL_STYLE)),DWORD(GetWindowLongPtrW(h,GWL_EXSTYLE)),ActiveWindowDpi(h));
+            auto* mmi=reinterpret_cast<MINMAXINFO*>(l);mmi->ptMinTrackSize={wr.right-wr.left,wr.bottom-wr.top};return 0;
+        }
+        case WM_SIZE:ResizeSettingsChildren(h,kPassesPageDesignW,PassesPageHeight());return 0;
+        // The panel behind this page can move while it is up (the RenoDX
+        // switch, a preset); the page follows the live settings rather than the
+        // moment it was built, the way the RenoDX window's route note does.
+        case WM_ACTIVATE:SyncPassesPageControls(h);return 0;
+        case WM_COMMAND:{
+            const int id=LOWORD(w);const int code=HIWORD(w);
+            const bool mochizuki=MochizukiRuntime();
+            const auto afterLmxxfChange=[&](){
+                ReadLmxxfPassControls(h);
+                SyncPassesPageControls(h);
+                if(m_neuralWnd&&IsWindow(m_neuralWnd))SyncNeuralSettingControls(m_neuralWnd);
+                SchedulePausedSettingsPreview();
+            };
+            if(!mochizuki){
+                if(id==IDC_NS_PASSES&&code==CBN_SELCHANGE){afterLmxxfChange();return 0;}
+                if((id==IDC_NS_SKIN_PROTECT||id==IDC_NS_CHAINED||id==IDC_NS_MP_PREDICT)&&code==BN_CLICKED){
+                    // The owner-drawn boxes do not flip their own check.
+                    if(HWND box=GetDlgItem(h,id))SetCheckBoxState(box,!CheckBoxState(box));
+                    afterLmxxfChange();return 0;
+                }
+                if((id==IDC_NS_MP_SKIP||id==IDC_NS_TEMPORAL_MODE)&&code==CBN_SELCHANGE){afterLmxxfChange();return 0;}
+            }
+            if(mochizuki){
+                if(id==IDC_NS_PASSES&&code==CBN_SELCHANGE){
+                    if(HWND combo=GetDlgItem(h,id)){
+                        const int index=int(SendMessageW(combo,CB_GETCURSEL,0,0));
+                        if(index!=CB_ERR&&!MochizukiRenoDxRoute())
+                            m_neuralSettings.passes=static_cast<uint32_t>(std::clamp(index+1,1,3));
+                    }
+                    SyncPassesPageControls(h);
+                    if(m_neuralWnd&&IsWindow(m_neuralWnd))SyncNeuralSettingControls(m_neuralWnd);
+                    SchedulePausedSettingsPreview();
+                    return 0;
+                }
+                if(id==IDC_NS_MZ_PASSES&&code==BN_CLICKED){ShowMochizukiPassSettings();return 0;}
+                if((id==IDC_NS_MZ_PASS2_PRESET||id==IDC_NS_MZ_PASS3_PRESET)&&code==BN_CLICKED){
+                    ApplyLaterPassPreset(id==IDC_NS_MZ_PASS3_PRESET?3:2);return 0;
+                }
+            }
+            if(id==IDC_MZP_RESET){
+                if(mochizuki){
+                    // Reset is a plain reset of what this page owns: both later
+                    // passes back to "follow pass 1" and the ladder back to the
+                    // runtime's default (2). It is not a third one-click look.
+                    m_mochizuki.pass2={};m_mochizuki.pass3={};
+                }else{
+                    // lmxxf: the defaults the panel's Reset hands these switches
+                    // (Small off, chained on, skin protect / prediction / skip
+                    // on, temporal mode Off).
+                    m_amdSmallModel=false;
+                    m_neuralSettings.chainedHistory=NeuralSettings{}.chainedHistory;
+                    m_amdSkinProtect=true;m_amdMultiPassPredict=true;m_amdMultiPassSkip=true;
+                    m_amdTemporalMode=amd_lmxxf::kAmdTemporalModeDefault;
+                }
+                m_neuralSettings.passes=DefaultPassesFor(m_opt.neuralBackend,m_amdNrRuntime);
+                SyncPassesPageControls(h);
+                if(mochizuki&&m_passWnd&&IsWindow(m_passWnd))SyncPassSettingControls(m_passWnd);
+                if(m_neuralWnd&&IsWindow(m_neuralWnd))SyncNeuralSettingControls(m_neuralWnd);
+                SaveVideoSettings();SchedulePausedSettingsPreview();return 0;
+            }
+            if(id==IDC_MZP_APPLY){ApplyNeuralSettings();return 0;}
+            if(id==IDC_MZP_CLOSE){DestroyWindow(h);return 0;}
+            break;
+        }
+        case WM_CLOSE:DestroyWindow(h);return 0;
+        case WM_DESTROY:SaveVideoSettings();m_settingsDesignLayout.erase(h);ReleaseDialogTips(h);if(h==m_passesPageWnd)m_passesPageWnd=nullptr;return 0;
+        }
+        return DefWindowProcW(h,m,w,l);
+    }
+
+    static LRESULT CALLBACK PassesPageWndProcStatic(HWND h,UINT m,WPARAM w,LPARAM l){
+        PlayerApp* a=nullptr;
+        if(m==WM_NCCREATE){auto* cs=reinterpret_cast<CREATESTRUCTW*>(l);a=static_cast<PlayerApp*>(cs->lpCreateParams);SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(a));}
+        else a=reinterpret_cast<PlayerApp*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+        return a?a->PassesPageWndProc(h,m,w,l):DefWindowProcW(h,m,w,l);
     }
 
     // ---- RenoDX Settings -------------------------------------------------
@@ -17220,6 +17649,10 @@ case IDM_EXPORT_STAGES:if(m_exportWorker.joinable())CancelExport();else ShowExpo
     // RenoDxSettings). Null while closed; the dialog edits a working copy and
     // commits it to m_renoDx on Apply, discarding it on Close.
     HWND m_renoWnd=nullptr;
+    // The Mochizuki passes page: the pass ladder, the per-pass door and the two
+    // one-click later-pass looks in a tool window of their own (see
+    // ShowPassesPage). Null while closed.
+    HWND m_passesPageWnd=nullptr;
     int m_passColumns=3;
     int m_passDesignW=1040;
     // Tooltip host per settings dialog, and the strings each host points at:
@@ -17967,11 +18400,25 @@ static int RunRenderCommand(const render_command::Parsed& parsed,const std::vect
         // two paths one picture. Applied here rather than inside
         // ReadSavedMochizukiOptions because the route lives in [NeuralSettings]
         // and that reader only sees the Mochizuki keys.
-        const int route=MigrateRouteFromOverrides(neuralSettings.route,IniHasNeuralRoute(settings),
-                                                 job.mochizuki);
+        int route=MigrateRouteFromOverrides(neuralSettings.route,IniHasNeuralRoute(settings),
+                                            job.mochizuki);
         RenoDxSettings reno{};
         LoadRenoDxSettings(settings,reno);
         if(route==1&&reno.IsEmpty())reno=RenoDxSettings::MeasuredBaseline();
+        // A RenoDX preset (rdx-01 / rdx-03) is the whole recipe - the route, the
+        // [RenoDX] layer knobs and the ten look pairs - not the machine's saved
+        // profile: `--preset rdx-01` renders what the scan measured even on a
+        // machine that never picked it in the dialog, and overrides whatever
+        // profile settings stood in for those three parts.
+        if(command.preset&&neural_presets::kPresets[*command.preset].renoDxRoute){
+            const neural_presets::Preset& preset=neural_presets::kPresets[*command.preset];
+            route=1;
+            reno=neural_presets::PresetRenoDx(preset);
+            std::erase_if(job.mochizuki.overrides,[](const auto& entry){
+                return neural_presets::IsRenoDxPresetOverrideKey(entry.first);});
+            for(auto& entry:neural_presets::ParseRenoDxPresetOverrides(preset.renoDxOverride))
+                job.mochizuki.overrides.push_back(std::move(entry));
+        }
         ApplyNeuralRoute(job.mochizuki,route==1,reno);
         // The look knobs come from the settings this export already resolved
         // (the preset or the file, then any command-line override), so an export

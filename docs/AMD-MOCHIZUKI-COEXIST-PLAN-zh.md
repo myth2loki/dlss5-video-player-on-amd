@@ -973,6 +973,62 @@ OptiScaler 里的 `FollowPass1 = 1`，三档画面完全一致。
 - **`followPass1` 时该档 tone 恒为 0**，不是继承 pass 1 的 2.0。用户在 pass 1 面板上
   把 tone 设成 2.0，第 2 档仍然是 0——这是上游防复合的设计，不是 bug。
 
+## 17. 遍数设置搬到二级页面（2026-12-20）
+
+神经面板右列的 **`Neural passes` 下拉、`Pass settings…` 门、`Later passes · one click`
+两个一键按钮以及 RenoDX 提示行** 搬到独立工具窗 **`Mochizuki · 多遍设置`**
+（`ShowMochizukiPassesSettings`，486×216 design units），形态与 `RenoDX 设置` 一致：
+主面板右列 RenoDX 行下方新增一行 **标题 `Neural passes`（左）+ 门按钮 `多遍设置…`（右，
+`IDC_NS_MZ_PASSES_SETTINGS`，与 `RenoDX 设置…` 同列对齐）**，点开即用；RenoDX 路由开启时门置灰，页面里的下拉、两个预设和 per-pass 门也一起置灰
+（门内下拉固定显示 1 档，`ApplyLaterPassPreset` 对路由开启时的直达调用直接拒绝）。
+
+| 项 | 搬走之后 |
+|---|---|
+| 主面板右列 | 只剩 RenoDX 行 → `Neural passes` 标题 + `多遍设置…` 门（与 RenoDX 行同构、按钮同列）→ Mochizuki 自己的控件（网络 / 高光保护 / 历史 / 渲染开关 / 预处理 / INT4）→ Guide 两项 |
+| 页面控件 | 复用原 id：`IDC_NS_PASSES`（3 项）、`IDC_NS_MZ_PASSES`、`IDC_NS_MZ_PASS2_PRESET`、`IDC_NS_MZ_PASS3_PRESET`；页脚新 id `IDC_MZP_RESET/APPLY/CLOSE` |
+| 页面语义 | 与 per-pass 窗一致直接改实时设置：下拉改动读回档数 → 同步 per-pass 门 → 700 ms 暂停预览；一键预设仍立刻 `ApplyNeuralSettings()` 并同步页面下拉；Reset 把 pass2/pass3 归零（follow pass 1）+ 档数回运行时默认 2；Apply 走 `ApplyNeuralSettings()` |
+| 档数联动 | `UpdatePerPassDoor` 改读宿主窗口的下拉（页面拥有它）；**档数降到 1 时开着的 per-pass 窗也关闭**（原来只在列数不匹配时关，1 档会留下 2 档的窗） |
+| 面板高度 | 右列 Guide 行现在止于 y=396，必须让开 `IDC_NS_STATE` 的 `372+drop`；`drop` 从 82 改为 32，面板 568 → 518 design units |
+| 小修 | `RenoDX 设置…` 按钮宽 200 → 168（原右缘 1052 超出 1040 客户区）；提示文案 `RenoDX 关闭时` → `RenoDX 开启时`（`route==1` 才置灰，原文说反了） |
+| lmxxf / NVIDIA 右列重排（2026-12-21） | 同一面板另一分支原就叠字：`IDC_NS_MP_SKIP` 传 `x=212+right`（helper 再加 16/132 → label 748、combo 864..1144，超出 1040 客户区 104），且各行 22 单位紧贴 ⇒ 选项互相覆盖、`Temporal mode` 压在 `GUIDES SENT TO THE MODEL` 上。现：检查框行 `y=72+top`（skin 532..768、chained 780..1020）、`Predict`/`Later passes` 行 `y=100+top`（`Later passes` x=right+208、combo 860..1024 宽 164）、`Temporal mode` 单独一行 `y=132+top`，下方 `guideBase=160+top`（AMD，含 Temporal 行）/`140+top`（NVIDIA），依次 +26/+64/+92/+126；底部 355 < `IDC_NS_STATE` 372，面板仍是 1040×486 |
+
+回归：`PlayerUiRegressionTests` 66 用例 / 3238 断言 / 22 失败（基线同为 22，Mochizuki
+用例全过；新增 78 条断言覆盖门、页面几何、下拉→门联动、1 档关 per-pass 窗、预设、
+Reset、RenoDX 置灰与拒绝）。截图：`neural-panel-mochizuki.png`、
+`mochizuki-passes-page.png`（`DLSS5_UI_SHOTS` 输出）。
+
+### 17.1 lmxxf 面板同样给两扇门（2026-12-21）
+
+用户把运行时切到 lmxxf（`[AmdNeural] Runtime=lmxxf`，00:21 菜单切换）后发现右列
+「RenoDX 设置」与「Neural passes 设置」两扇门都不见了：两者此前只在 `BuildMochizukiCostGroup`
+里建，lmxxf 走的还是旧的内联 `BuildNeuralSettingControls` else 分支（且该分支刚修完叠字）。
+
+现在 **AMD 两个运行时的右列同构**：
+
+| 行 | Mochizuki | lmxxf |
+|---|---|---|
+| `QUALITY AND RENDER TIME` 下 | `[ ] RenoDX` + `RenoDX 设置…`（按路由置灰） | 同位置两控件都在，但**恒灰**（调色层只存在于 Mochizuki 包）；下面一行提示 `neural.settings.renodx_unsupported`：「当前运行时（lmxxf）不支持 RenoDX 调色层；切到 Mochizuki 运行时可用」 |
+| 第二行 | `Neural passes` 标题 + `多遍设置…` 门 | 同左（`neural.tip.passespage_open_lmxxf`） |
+| 右侧其余 | MOCHIZUKI 自有控件 | Guides（Motion vectors / Depth）+ Across frames（Scene cuts / Temporal stability） |
+| 门打开的页面 | `Mochizuki · 多遍设置` 486×216（原样） | `lmxxf · 多遍设置` 486×236：4 档 ladder（Small 0.5× / 1 / 2 / 3）+ Keep skin tones + Keep temporal history per pass + Predict third pass + Later passes（Skip ViT + C512）+ Temporal mode；底部 Reset / Apply / Close |
+
+- lmxxf 页面直接改实时设置（`ReadLmxxfPassControls`），置灰规则与原内联控件一致：chained / skin /
+  skip 仅 >1 档、predict 仅 3 档、Temporal mode 仅 1 档 Original（`AmdTemporalModeCanRun`）；
+  页面 Reset = Small 关、3 档、chained/skin/predict/skip 开、Temporal mode 回默认 Off；
+  下拉/开关/复选框改动会同步主面板（`SyncNeuralSettingControls`）并 `SchedulePausedSettingsPreview`。
+  `IDC_NS_PASSES / SKIN_PROTECT / CHAINED / MP_PREDICT / MP_SKIP / TEMPORAL_MODE` 已从 lmxxf 主面板移除。
+- lmxxf 主面板不再能读这些控件后，`ReadNeuralSettingControls` 对它们全部加 `GetDlgItem` 守卫
+  （`CheckBoxState(nullptr)` 为 false，缺控件时会把 chainedHistory/skinProtect/predict 静默清零）；
+  灰掉的 RenoDX checkbox 不参与读回（不覆盖已存 `route`）；NVIDIA 后端面板保持原内联布局。
+- 命名随泛化：`m_mzPassesWnd → m_passesPageWnd`、`ShowPassesPage`、`SyncPassesPageControls`、
+  `BuildPassesPageControls`（按 `MochizukiRuntime()` 分流 page 布局与 WndProc 分支）、类名
+  `DLSSVideoPassesPageClassV1`；切运行时仍销毁页面重建。
+- 回归：`PlayerUiRegressionTests` 66 用例 / 3371 断言 / 22 失败（基线同 22）；
+  `neural_settings_dialog_amd_ladder_test` 改为经门操作页面（两扇门存在与禁用状态、面板不再有内联控件、
+  页面几何、4 档计数与索引、Small/3 档/1 档的置灰联动、owner-draw 翻转、Apply 写 `SmallModel`、Reset），
+  截图 `neural-panel-amd-lmxxf.png`、`passes-page-amd-lmxxf.png`。
+
+
 
 
 

@@ -473,6 +473,12 @@ bool Runtime::MochizukiControlDefaults(MochizukiNrControls& out)
     out = MochizukiNrControls{};
     const uint32_t size = MochizukiControlsSize();
     if (size == 0 || mochizukiGetControlDefaults_ == nullptr) return false;
+    // A package of another revision is not copied across the two layouts: the
+    // 1.14.0 ABI inserted twelve fields in the middle of the RenoDX block, so
+    // reading its bytes through this header would seed every later field with
+    // the wrong value. SetControls names the mismatch; here the answer is simply
+    // that this package's defaults are not readable.
+    if (size != sizeof(MochizukiNrControls)) return false;
     // The payload is the package's own size, with its own struct_size stamped in:
     // the export refuses any other value, the same exact-size contract SetControls
     // obeys below.
@@ -481,7 +487,7 @@ bool Runtime::MochizukiControlDefaults(MochizukiNrControls& out)
     if (mochizukiGetControlDefaults_(reinterpret_cast<MochizukiNrControls*>(payload.data())) !=
         static_cast<int32_t>(LMXXF_NR_OK))
         return false;
-    std::memcpy(&out, payload.data(), std::min<size_t>(sizeof(out), payload.size()));
+    std::memcpy(&out, payload.data(), sizeof(out));
     out.struct_size = sizeof(out);
     return true;
 }
@@ -550,15 +556,21 @@ bool Runtime::SetControls(const MochizukiNrControls& controls, std::wstring* err
         if (error) *error = L"MochizukiNrRuntime.dll: no accepted MochizukiNrControls size";
         return false;
     }
-    // The payload is the package's own size, zero-filled, with this header's
-    // leading fields copied in. Every field this host sets sits in the head of
-    // the struct (intensity, style, tone, structure, skin, mask, ratio, history
-    // strength, white point, apply), whose offsets do not move between the
-    // revisions; the tail - RenoDX, INT4, preprocessing - stays at the package's
-    // defaults instead of being written with a newer header's layout.
+    // The layouts are exact-size contracts, not append-only ones: the 1.14.0
+    // package inserted twelve reno_fast_* fields after reno_passes. Copying a
+    // shorter header into the zero-filled package payload (what this used to do)
+    // put every later reno_* field - look, resolution scale, per-pass, chained
+    // history - and network_model at offsets the package reads as other fields.
+    // Refuse rather than render a picture the controls did not ask for.
+    if (size != sizeof(MochizukiNrControls)) {
+        if (error) *error = L"MochizukiNrRuntime.dll: controls ABI mismatch: package struct " +
+                            std::to_wstring(size) + L" bytes, this header " +
+                            std::to_wstring(sizeof(MochizukiNrControls)) +
+                            L" bytes; the two revisions must match (refusing to copy across layouts)";
+        return false;
+    }
     std::vector<uint8_t> payload(size, 0);
-    const size_t copyBytes = std::min<size_t>(sizeof(MochizukiNrControls), size);
-    std::memcpy(payload.data(), &controls, copyBytes);
+    std::memcpy(payload.data(), &controls, sizeof(controls));
     std::memcpy(payload.data(), &size, sizeof(size));
     const int32_t result = mochizukiSetControls_(
         context_, reinterpret_cast<const MochizukiNrControls*>(payload.data()));

@@ -348,9 +348,18 @@ measure the tone map rather than the model. **Save comparison image**, exports
 and the cache stay SDR.
 
 **DLSS > Neural settings** (`Ctrl+N`) opens with the **Look preset**: Standard
-(recommended), Detail only, Gentle or Strong, with a line saying what the chosen one
-does. Moving any control afterwards makes it **Custom**, named after the preset it
-came from ("Custom · from Strong"); picking a preset again brings its values back.
+(recommended), Detail only, Gentle or Strong - and, on the AMD Mochizuki runtime,
+two RenoDX presets: **RenoDX 01: Cinematic 1-pass** and **RenoDX 03: Standard to
+Cinematic**. Both RenoDX presets switch the RenoDX route on and write the
+RenoDX layer's look at once: 01 runs one Cinematic pass (the lowest ghosting and
+flicker of the 2026-12-20 multi-pass scan), 03 runs pass 1 Standard and pass 2
+Cinematic (the scan's best two-stage shape - better colour and texture than
+repeating pass 1, at about twice the ghosting). They are greyed out on NVIDIA and
+on the lmxxf runtime, where neither the route nor the RenoDX layer exists; see
+`docs/measurements/multipass-renodx-20261220/REPORT.md`. A preset line says what
+the chosen one does. Moving any control or RenoDX knob afterwards makes it
+**Custom**, named after the preset it came from ("Custom · from Strong"); picking
+a preset again brings its values back.
 The same presets are under **DLSS > Neural presets**. Below it the dialog exposes
 the neural model's style, local tone, local structure, color strength, intensity,
 skin structure and automatic mask - in that order, the order of how far each one
@@ -1222,9 +1231,14 @@ What to render, as the dialog's ticks and settings choose it:
   order above whatever order they are listed in. Without it, `nr`.
 - `--height` is the Super Resolution rung and `--multiplier` the frame
   generation rate, 1440 and 2 by default. Each needs its stage.
-- `--preset` is one of `standard`, `detail-only`, `gentle` or `strong`, the
-  presets in **DLSS > Neural presets** (`natural`, Standard's name before 0.28.2,
-  still works). Without it the render uses the Neural settings the player saved.
+- `--preset` is one of `standard`, `detail-only`, `gentle`, `strong`, `rdx-01`
+  or `rdx-03`, the presets in **DLSS > Neural presets** (`natural`, Standard's
+  name before 0.28.2, still works). Without it the render uses the Neural
+  settings the player saved. The two `rdx-` presets are the AMD Mochizuki RenoDX
+  route recipes from the 2026-12-20 multi-pass scan: they turn the RenoDX route
+  on, set the [RenoDX] layer knobs and write the look into `MochizukiOverride`,
+  overriding the saved profile for those parts. On another backend those keys
+  reach no pixel, which is why the dialog and menu grey the two rows there.
 - `--style` is **Style**: `default`, `natural` or `cinematic`, applied over
   `--preset`. Natural moves the picture furthest from the source. It also lets a
   script render twice with two looks - `dlss5-convert clip.mp4 --style natural`,

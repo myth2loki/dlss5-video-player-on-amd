@@ -2,8 +2,15 @@
 
 #include "NeuralSettings.h"
 
+#include <array>
+#include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 // Named starting points for the six neural controls.
 //
@@ -45,6 +52,14 @@ struct Preset {
     // printed beside each rung; a ladder without the numbers is just a menu.
     std::string_view cost;
     NeuralSettings settings;
+    // AMD Mochizuki RenoDX route presets (rdx-01 / rdx-03): whether the preset
+    // turns the route on, the [RenoDX] layer knobs it sets, and the
+    // MochizukiOverride pairs the stage-level look and pass-1 controls travel
+    // in. False/empty for the four NVIDIA look presets, where `settings` alone
+    // is the preset.
+    bool renoDxRoute = false;
+    std::array<double, RenoDxSettings::Count> renoDx{};
+    std::string_view renoDxOverride{};
 };
 
 // Measured cost, 2026-09-21, RTX 5090.
@@ -69,6 +84,95 @@ struct Preset {
 // That answer is worth printing precisely because it is "no cost": a viewer
 // choosing between four rungs needs to know the choice is about the look and
 // nothing else.
+
+// ---- AMD Mochizuki RenoDX route presets (2026-12-20) ----------------------
+//
+// The two arms the multi-pass scan kept (docs/measurements/multipass-renodx-20261220):
+// the PBE Layer-2 look on the Mochizuki runtime's RenoDX route.
+//   01: one Cinematic pass (style 2, intensity 0.91, local tone 0.28) - the
+//       scan's lowest ghosting/flicker.
+//   03: pass 1 Standard (1.00 / 1.00), pass 2 owns Cinematic (0.91 / 0.28) -
+//       the best two-stage shape; better colour/texture, about 2x the ghosting.
+// Both share the look: detail 0.80, highlights 0.60, tone 1.19, shadows 1.00,
+// colour 1.00, detail radius 1.00, detail stability 0.00 (off), look stabilise
+// 0.00, stabilise 60 ms, mvec 1.0, look mode on, chained history on, plus the
+// stage-level knobs below (0.85 resolution scale, look strength 1.48, brighten
+// 0.70, darken 0.31, midtones 0.75, halo 0.05 / halo bright 0.10).
+//
+// The stage-level knobs and pass 1's own style/intensity/tone have no panel
+// field in RenoDxSettings; they travel as MochizukiOverride pairs, which is the
+// only way the runtime's ABI takes them today. Applying a preset writes them to
+// [AmdNeural] MochizukiOverride (merging around any other hand-written pair) so
+// the selection survives a restart; the route and the layer knobs persist in
+// [NeuralSettings] Route and [RenoDX] as usual.
+using RenoDxValues = std::array<double, RenoDxSettings::Count>;
+
+inline constexpr std::string_view kRenoDx01Override =
+    "reno_style=2;reno_intensity=0.91;reno_local_tone=0.28;"
+    "reno_resolution_scale=0.85;reno_look_strength=1.48;reno_look_brighten=0.70;"
+    "reno_look_darken=0.31;reno_look_midtones=0.75;reno_look_halo_bright=0.10;reno_look_halo=0.05";
+inline constexpr std::string_view kRenoDx03Override =
+    "reno_style=0;reno_intensity=1.00;reno_local_tone=1.00;"
+    "reno_resolution_scale=0.85;reno_look_strength=1.48;reno_look_brighten=0.70;"
+    "reno_look_darken=0.31;reno_look_midtones=0.75;reno_look_halo_bright=0.10;reno_look_halo=0.05";
+
+// The look both RenoDX presets share. Unused later passes sit at the package's
+// "follow pass 1 / standard / 1.0 / 1.0", which is what the measured arms wrote
+// and what makes ApplyNeuralRoute add no per-pass override for them.
+inline constexpr RenoDxValues RenoDxLookValues()
+{
+    RenoDxValues values{};
+    for (int i = 0; i < RenoDxSettings::Count; ++i) values[i] = RenoDxSettings::kStart[i];
+    using R = RenoDxSettings;
+    values[R::Detail] = 0.80;
+    values[R::Highlights] = 0.60;
+    values[R::Tone] = 1.19;
+    values[R::Shadows] = 1.00;
+    values[R::Colour] = 1.00;
+    values[R::DetailRadius] = 1.00;
+    values[R::DetailStability] = 0.00;
+    values[R::LookStabilize] = 0.00;
+    values[R::StabilizeMs] = 60.00;
+    values[R::MvecScaleX] = 1.00;
+    values[R::MvecScaleY] = 1.00;
+    values[R::LookMode] = 1.00;
+    values[R::ChainedHistory] = 1.00;
+    for (int slot = 0; slot < 3; ++slot) {
+        const int base = R::Pass2Follow + slot * 4;
+        values[base + 0] = 1.00;
+        values[base + 1] = 0.00;
+        values[base + 2] = 1.00;
+        values[base + 3] = 1.00;
+    }
+    return values;
+}
+
+inline constexpr RenoDxValues RenoDx01Values()
+{
+    RenoDxValues values = RenoDxLookValues();
+    values[RenoDxSettings::RenoPasses] = 1.00;
+    return values;
+}
+
+inline constexpr RenoDxValues RenoDx03Values()
+{
+    RenoDxValues values = RenoDxLookValues();
+    using R = RenoDxSettings;
+    values[R::RenoPasses] = 2.00;
+    values[R::Pass2Follow] = 0.00;
+    values[R::Pass2Style] = 2.00;
+    values[R::Pass2Intensity] = 0.91;
+    values[R::Pass2Tone] = 0.28;
+    return values;
+}
+
+// The NeuralSettings the RenoDX presets carry: the neutral defaults with the
+// route on. On route 1 the Mochizuki runtime reads the RenoDX layer's own
+// controls, not these (measured 2026-12-20: changing every one of them on arm
+// 01 rendered byte-identical output), so the neutral values are the honest ones;
+// route=1 is what the panel's switch and the saved profile key on.
+inline constexpr NeuralSettings kRenoDxNeuralSettings{
+    1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 0, 0, true, 1, 1, true};
 
 // `Standard` (key `natural`) first: it is the shipped default, and the order is
 // the order the UI offers them in.
@@ -105,6 +209,26 @@ inline constexpr Preset kPresets[] = {
      "6.31 s measured. Every preset renders in the same time - they change the "
      "look, not the speed.",
      NeuralSettings{1.0f, 2.0f, 1.5f, -1.0f, 1.0f, 0, 0, true}},
+
+    // AMD Mochizuki RenoDX route. Measured in
+    // docs/measurements/multipass-renodx-20261220: 01 is the cleanest temporal
+    // result (ghost 0.723, 2.77 ms/frame), 03 the best two-stage shape
+    // (ghost 1.578, 5.82 ms/frame) - both against the PBE Layer-2 look.
+    {"rdx-01", "rdx-01", "RenoDX 01: Cinematic 1-pass",
+     "AMD Mochizuki RenoDX route with the PBE Layer-2 look on one Cinematic pass "
+     "(intensity 0.91, local tone 0.28). The multi-pass scan's cleanest temporal "
+     "result: lowest ghosting and flicker of the scan.",
+     "2.77 ms/frame measured (RX 9070 XT, 1920x800, small network, 1 pass). Turns "
+     "the route on and writes the look into MochizukiOverride.",
+     kRenoDxNeuralSettings, true, RenoDx01Values(), kRenoDx01Override},
+
+    {"rdx-03", "rdx-03", "RenoDX 03: Standard to Cinematic",
+     "The scan's best two-stage shape: pass 1 Standard (structure), pass 2 owns "
+     "Cinematic at intensity 0.91 / local tone 0.28 with the same look. Better "
+     "colour and texture than repeating pass 1; ghosting about doubles against rdx-01.",
+     "5.82 ms/frame measured (RX 9070 XT, 1920x800, small network, 2 passes). Turns "
+     "the route on and writes the look into MochizukiOverride.",
+     kRenoDxNeuralSettings, true, RenoDx03Values(), kRenoDx03Override},
 };
 
 inline constexpr size_t kPresetCount = sizeof(kPresets) / sizeof(kPresets[0]);
@@ -130,6 +254,124 @@ inline size_t IndexOfKey(std::string_view key)
 {
     for (size_t index = 0; index < kPresetCount; ++index)
         if (kPresets[index].key == key) return index;
+    return kPresetCount;
+}
+
+// ---- The RenoDX presets' recipe, as functions over the live settings ------
+//
+// The four NVIDIA presets are their NeuralSettings alone; the two RenoDX ones
+// also carry the route, the [RenoDX] layer knobs and ten MochizukiOverride
+// pairs. These helpers are the one spelling of that recipe shared by the
+// dialog/menu detection, the preset apply and `--preset` on the command line.
+
+inline RenoDxSettings PresetRenoDx(const Preset& preset)
+{
+    if (!preset.renoDxRoute) return RenoDxSettings{};
+    RenoDxSettings out;
+    for (int i = 0; i < RenoDxSettings::Count; ++i) out.value[i] = preset.renoDx[i];
+    return out;
+}
+
+// The MochizukiOverride names a RenoDX preset owns. A preset apply replaces
+// exactly these and keeps every other hand-written pair in the line.
+inline constexpr std::string_view kRenoDxPresetOverrideKeys[] = {
+    "reno_style", "reno_intensity", "reno_local_tone", "reno_resolution_scale",
+    "reno_look_strength", "reno_look_brighten", "reno_look_darken", "reno_look_midtones",
+    "reno_look_halo", "reno_look_halo_bright"};
+
+inline bool IsRenoDxPresetOverrideKey(std::string_view name)
+{
+    for (const std::string_view key : kRenoDxPresetOverrideKeys)
+        if (key == name) return true;
+    return false;
+}
+
+inline std::vector<std::pair<std::string, double>> ParseRenoDxPresetOverrides(std::string_view text)
+{
+    std::vector<std::pair<std::string, double>> out;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t semi = text.find(';', start);
+        const std::string_view item =
+            text.substr(start, semi == std::string_view::npos ? std::string_view::npos : semi - start);
+        start = semi == std::string_view::npos ? text.size() : semi + 1;
+        const size_t eq = item.find('=');
+        if (eq == std::string_view::npos || eq == 0 || eq + 1 >= item.size()) continue;
+        std::string value(item.substr(eq + 1));
+        char* end = nullptr;
+        const double parsed = std::strtod(value.c_str(), &end);
+        if (end == value.c_str() || *end != '\0' || !std::isfinite(parsed)) continue;
+        out.emplace_back(std::string(item.substr(0, eq)), parsed);
+    }
+    return out;
+}
+
+// The MochizukiOverride line after a preset is applied: existing pairs the
+// preset does not own are kept, the preset's own ten replace the previous ones.
+// Values are written as the two-decimal tokens the runtime line uses, so the
+// line reads back as the same doubles it was applied from.
+inline std::string MergeRenoDxPresetOverrides(std::string_view existing, std::string_view presetOverrides)
+{
+    std::string out;
+    const auto append = [&out](std::string_view item) {
+        if (item.empty()) return;
+        if (!out.empty()) out.push_back(';');
+        out.append(item);
+    };
+    size_t start = 0;
+    while (start < existing.size()) {
+        const size_t semi = existing.find(';', start);
+        const std::string_view item =
+            existing.substr(start, semi == std::string_view::npos ? std::string_view::npos : semi - start);
+        start = semi == std::string_view::npos ? existing.size() : semi + 1;
+        const size_t eq = item.find('=');
+        if (eq == std::string_view::npos || eq == 0) continue;
+        if (IsRenoDxPresetOverrideKey(item.substr(0, eq))) continue;
+        append(item);
+    }
+    for (const auto& [name, value] : ParseRenoDxPresetOverrides(presetOverrides)) {
+        char number[32]{};
+        std::snprintf(number, sizeof(number), "%.2f", value);
+        std::string pair = name;
+        pair.push_back('=');
+        pair.append(number);
+        append(pair);
+    }
+    return out;
+}
+
+// What the runtime's controls hold once ApplyNeuralSettings has applied the
+// preset: the preset's own pairs first, then the keys ApplyNeuralRoute derives
+// from the layer knobs (renodx_enabled, reno_look_mode, the moved look knobs) -
+// the exact list MochizukiOptions::overrides carries into the job key.
+inline MochizukiOptions PresetMochizukiOptions(const Preset& preset)
+{
+    MochizukiOptions options;
+    if (!preset.renoDxRoute) return options;
+    options.overrides = ParseRenoDxPresetOverrides(preset.renoDxOverride);
+    ApplyNeuralRoute(options, true, PresetRenoDx(preset));
+    return options;
+}
+
+// Whether the live settings are this preset's. For the NVIDIA look presets
+// that is their NeuralSettings; for a RenoDX preset it also needs the route,
+// the layer knobs and the effective override list to be the preset's, because
+// those are as much a part of its picture (and of its job key) as the controls.
+inline bool PresetMatches(const Preset& preset, const NeuralSettings& settings,
+                          const RenoDxSettings& renoDx, const MochizukiOptions& mochizuki)
+{
+    if (!(preset.settings == settings)) return false;
+    if (!preset.renoDxRoute) return true;
+    if (!(PresetRenoDx(preset) == renoDx)) return false;
+    return mochizuki.overrides == PresetMochizukiOptions(preset).overrides;
+}
+
+// The preset the live state is, or kPresetCount (Custom).
+inline size_t IndexOf(const NeuralSettings& settings, const RenoDxSettings& renoDx,
+                      const MochizukiOptions& mochizuki)
+{
+    for (size_t index = 0; index < kPresetCount; ++index)
+        if (PresetMatches(kPresets[index], settings, renoDx, mochizuki)) return index;
     return kPresetCount;
 }
 

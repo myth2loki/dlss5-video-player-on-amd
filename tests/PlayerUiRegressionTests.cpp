@@ -701,39 +701,148 @@ struct PlayerAppTestAccess {
         app.m_amdNrRuntime = AmdNrRuntime::Lmxxf;
         app.m_neuralSettings = {}; app.m_renderGuides = {}; app.m_temporalSettings = {};
         app.m_amdSmallModel = false; app.m_neuralSettings.passes = 3;
+        const std::filesystem::path shots = windowShotDirectory();
         app.ShowNeuralSettings();
         CHECK(app.m_neuralWnd != nullptr);
         if (app.m_neuralWnd) {
             const HWND dialog = app.m_neuralWnd;
-            CHECK_EQ(int(SendMessageW(GetDlgItem(dialog, IDC_NS_PASSES), CB_GETCOUNT, 0, 0)), 4);
-            // The saved count sits AT its index on this ladder, one above the
-            // NVIDIA one's: 3 passes is the third rung, not the second.
-            app.SyncNeuralSettingControls(dialog);
-            CHECK_EQ(int(SendMessageW(GetDlgItem(dialog, IDC_NS_PASSES), CB_GETCURSEL, 0, 0)), 3);
-            // The first rung is the model: it forces the count to one and the
-            // stacking switches render nothing beside it.
-            SendMessageW(GetDlgItem(dialog, IDC_NS_PASSES), CB_SETCURSEL, 0, 0);
-            app.NeuralWndProc(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_PASSES, CBN_SELCHANGE), 0);
-            CHECK(app.m_amdSmallModel);
-            CHECK_EQ(app.m_neuralSettings.passes, 1);
-            CHECK(IsWindowEnabled(GetDlgItem(dialog, IDC_NS_SKIN_PROTECT)) == FALSE);
-            CHECK(IsWindowEnabled(GetDlgItem(dialog, IDC_NS_MP_SKIP)) == FALSE);
-            CHECK(IsWindowEnabled(GetDlgItem(dialog, IDC_NS_CHAINED)) == FALSE);
-            // And back up the Original ladder, the model released: three passes
-            // is the top rung this runtime takes.
-            SendMessageW(GetDlgItem(dialog, IDC_NS_PASSES), CB_SETCURSEL, 3, 0);
-            app.NeuralWndProc(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_PASSES, CBN_SELCHANGE), 0);
-            CHECK(!app.m_amdSmallModel);
-            CHECK_EQ(app.m_neuralSettings.passes, 3);
-            CHECK(IsWindowEnabled(GetDlgItem(dialog, IDC_NS_SKIN_PROTECT)) != FALSE);
-            // Saved and read back, the model is its own value under the
-            // stacking switches' section - a machine that chose Small keeps
-            // rendering Small, and one that never touched it keeps the
-            // Original picture it always rendered.
-            SendMessageW(GetDlgItem(dialog, IDC_NS_PASSES), CB_SETCURSEL, 0, 0);
-            app.NeuralWndProc(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_PASSES, CBN_SELCHANGE), 0);
-            app.NeuralWndProc(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_APPLY, BN_CLICKED), 0);
-            CHECK_EQ(GetPrivateProfileIntW(L"AmdMultiPass", L"SmallModel", 0, app.SettingsPath().c_str()), 1u);
+            if (!shots.empty()) SaveWindowShot(dialog, shots / L"neural-panel-amd-lmxxf.png");
+            // Both doors sit at the top of the lmxxf column like Mochizuki's
+            // pair: the RenoDX row (greyed - its grading layer only exists in
+            // the Mochizuki package) and the Neural passes row.
+            const HWND renoCheck = GetDlgItem(dialog, IDC_NS_RENODX);
+            const HWND renoDoor = GetDlgItem(dialog, IDC_NS_RENODX_SETTINGS);
+            const HWND passesDoor = GetDlgItem(dialog, IDC_NS_MZ_PASSES_SETTINGS);
+            CHECK(renoCheck != nullptr);
+            CHECK(renoDoor != nullptr);
+            CHECK(passesDoor != nullptr);
+            CHECK(IsWindowEnabled(renoCheck) == FALSE);
+            CHECK(IsWindowEnabled(renoDoor) == FALSE);
+            CHECK(IsWindowEnabled(passesDoor) != FALSE);
+            // The ladder and its stacking switches left the panel for the
+            // passes page; the panel keeps the guides and the across-frames
+            // rows, all inside the client (Later passes once ran to 1144, 104
+            // units past the 1040 client, over the rows above it).
+            for (const int id : {IDC_NS_PASSES, IDC_NS_SKIN_PROTECT, IDC_NS_CHAINED, IDC_NS_MP_PREDICT,
+                                 IDC_NS_MP_SKIP, IDC_NS_TEMPORAL_MODE})
+                CHECK(GetDlgItem(dialog, id) == nullptr);
+            {
+                RECT client{};
+                CHECK(GetClientRect(dialog, &client) != FALSE);
+                for (const int id : {IDC_NS_RENODX_SETTINGS, IDC_NS_MZ_PASSES_SETTINGS, IDC_NS_GUIDE_MV,
+                                     IDC_NS_GUIDE_DEPTH, IDC_NS_SCENE_CUTS, IDC_NS_STABILITY}) {
+                    const HWND control = GetDlgItem(dialog, id);
+                    CHECK(control != nullptr);
+                    if (!control) continue;
+                    RECT body{};
+                    CHECK(GetWindowRect(control, &body) != FALSE);
+                    POINT corners[2] = {{body.left, body.top}, {body.right, body.bottom}};
+                    MapWindowPoints(nullptr, dialog, corners, 2);
+                    CHECK(corners[0].x >= 0);
+                    CHECK(corners[0].y >= 0);
+                    CHECK(corners[0].x * 2 >= client.right);
+                    CHECK(corners[1].x <= client.right);
+                    CHECK(corners[1].y <= client.bottom);
+                }
+            }
+            // The door opens the lmxxf passes page, which carries the ladder
+            // (four rungs: Small 0.5x, 1, 2, 3) and the stacking switches.
+            if (passesDoor)
+                SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_MZ_PASSES_SETTINGS, BN_CLICKED),
+                             reinterpret_cast<LPARAM>(passesDoor));
+            CHECK(app.m_passesPageWnd != nullptr);
+            const HWND page = app.m_passesPageWnd;
+            if (page) {
+                const HWND ladder = GetDlgItem(page, IDC_NS_PASSES);
+                CHECK(ladder != nullptr);
+                for (const int id : {IDC_NS_SKIN_PROTECT, IDC_NS_CHAINED, IDC_NS_MP_PREDICT,
+                                     IDC_NS_MP_SKIP, IDC_NS_TEMPORAL_MODE, IDC_MZP_RESET,
+                                     IDC_MZP_APPLY, IDC_MZP_CLOSE})
+                    CHECK(GetDlgItem(page, id) != nullptr);
+                if (!shots.empty()) SaveWindowShot(page, shots / L"passes-page-amd-lmxxf.png");
+                // Every control on the page sits inside its client.
+                {
+                    RECT client{};
+                    CHECK(GetClientRect(page, &client) != FALSE);
+                    for (const int id : {IDC_NS_PASSES, IDC_NS_SKIN_PROTECT, IDC_NS_CHAINED,
+                                         IDC_NS_MP_PREDICT, IDC_NS_MP_SKIP, IDC_NS_TEMPORAL_MODE,
+                                         IDC_MZP_RESET, IDC_MZP_APPLY, IDC_MZP_CLOSE}) {
+                        const HWND control = GetDlgItem(page, id);
+                        CHECK(control != nullptr);
+                        if (!control) continue;
+                        RECT body{};
+                        CHECK(GetWindowRect(control, &body) != FALSE);
+                        POINT corners[2] = {{body.left, body.top}, {body.right, body.bottom}};
+                        MapWindowPoints(nullptr, page, corners, 2);
+                        CHECK(corners[0].x >= 0);
+                        CHECK(corners[0].y >= 0);
+                        CHECK(corners[1].x <= client.right);
+                        CHECK(corners[1].y <= client.bottom);
+                    }
+                }
+                if (ladder) CHECK_EQ(int(SendMessageW(ladder, CB_GETCOUNT, 0, 0)), 4);
+                // The saved count sits AT its index on this ladder, one above
+                // the NVIDIA one's: 3 passes is the third rung, not the second.
+                app.SyncNeuralSettingControls(dialog);
+                if (ladder) CHECK_EQ(int(SendMessageW(ladder, CB_GETCURSEL, 0, 0)), 3);
+                const auto pick = [&](int index) {
+                    if (!ladder) return;
+                    SendMessageW(ladder, CB_SETCURSEL, WPARAM(index), 0);
+                    SendMessageW(page, WM_COMMAND, MAKEWPARAM(IDC_NS_PASSES, CBN_SELCHANGE),
+                                 reinterpret_cast<LPARAM>(ladder));
+                };
+                // The first rung is the model: it forces the count to one and
+                // the stacking switches render nothing beside it.
+                pick(0);
+                CHECK(app.m_amdSmallModel);
+                CHECK_EQ(app.m_neuralSettings.passes, 1);
+                CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_SKIN_PROTECT)) == FALSE);
+                CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_MP_SKIP)) == FALSE);
+                CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_CHAINED)) == FALSE);
+                CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_TEMPORAL_MODE)) == FALSE);
+                // And back up the Original ladder, the model released: three
+                // passes is the top rung this runtime takes. At three passes
+                // the prediction switch wakes and the temporal mode (one
+                // Original pass only) sleeps; it wakes at one Original pass.
+                pick(3);
+                CHECK(!app.m_amdSmallModel);
+                CHECK_EQ(app.m_neuralSettings.passes, 3);
+                CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_SKIN_PROTECT)) != FALSE);
+                CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_MP_PREDICT)) != FALSE);
+                CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_TEMPORAL_MODE)) == FALSE);
+                pick(1);
+                CHECK(!app.m_amdSmallModel);
+                CHECK_EQ(app.m_neuralSettings.passes, 1);
+                CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_TEMPORAL_MODE)) != FALSE);
+                CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_CHAINED)) == FALSE);
+                // The owner-drawn boxes flip through the page's own handler.
+                {
+                    const bool before = app.m_amdSkinProtect;
+                    const HWND protect = GetDlgItem(page, IDC_NS_SKIN_PROTECT);
+                    if (protect)
+                        SendMessageW(page, WM_COMMAND, MAKEWPARAM(IDC_NS_SKIN_PROTECT, BN_CLICKED),
+                                     reinterpret_cast<LPARAM>(protect));
+                    CHECK(app.m_amdSkinProtect == !before);
+                }
+                // Saved and read back, the model is its own value under the
+                // stacking switches' section - a machine that chose Small keeps
+                // rendering Small, and one that never touched it keeps the
+                // Original picture it always rendered.
+                pick(0);
+                SendMessageW(page, WM_COMMAND, MAKEWPARAM(IDC_MZP_APPLY, BN_CLICKED),
+                             reinterpret_cast<LPARAM>(GetDlgItem(page, IDC_MZP_APPLY)));
+                CHECK_EQ(GetPrivateProfileIntW(L"AmdMultiPass", L"SmallModel", 0, app.SettingsPath().c_str()), 1u);
+                // Reset on the page puts the page's switches back: Small
+                // released, three Original passes, skin protect on again.
+                SendMessageW(page, WM_COMMAND, MAKEWPARAM(IDC_MZP_RESET, BN_CLICKED),
+                             reinterpret_cast<LPARAM>(GetDlgItem(page, IDC_MZP_RESET)));
+                CHECK(!app.m_amdSmallModel);
+                CHECK_EQ(app.m_neuralSettings.passes, 3);
+                CHECK(app.m_amdSkinProtect);
+                if (ladder) CHECK_EQ(int(SendMessageW(ladder, CB_GETCURSEL, 0, 0)), 3);
+                DestroyWindow(page);
+                CHECK(app.m_passesPageWnd == nullptr);
+            }
             DestroyWindow(dialog);
             // The key is removed again rather than left at 1: the cases after
             // this one reload the settings, and a leftover model would follow
@@ -770,196 +879,271 @@ struct PlayerAppTestAccess {
             CHECK(GetDlgItem(dialog, IDC_NS_MZ_APPLY) != nullptr);
             CHECK(GetDlgItem(dialog, IDC_NS_MZ_PREPROCESS) != nullptr);
             CHECK(GetDlgItem(dialog, IDC_NS_MZ_INT4) != nullptr);
-            // The per-pass button, and where it is. It was first placed under
-            // the panel's note - a 848-unit static at y=396 - so it was drawn
-            // beneath it: invisible, unclickable, and no test noticed. Inside
-            // the client rect, tall enough to read, and in the bottom row.
-            {
-                const HWND passes = GetDlgItem(dialog, IDC_NS_MZ_PASSES);
-                CHECK(passes != nullptr);
-                if (passes) {
-                    RECT body{};
-                    CHECK(GetWindowRect(passes, &body) != FALSE);
-                    POINT corners[2] = {{body.left, body.top}, {body.right, body.bottom}};
-                    MapWindowPoints(nullptr, dialog, corners, 2);
-                    RECT client{};
-                    CHECK(GetClientRect(dialog, &client) != FALSE);
-                    CHECK(corners[0].x >= 0);
-                    CHECK(corners[0].y >= 0);
-                    CHECK(corners[1].x <= client.right);
-                    CHECK(corners[1].y <= client.bottom);
-                    CHECK(corners[1].y - corners[0].y >= 20);
-                    // Beside the pass ladder, in the right column's upper half.
-                    // The panel's note is a full-width static at y=396, so a
-                    // control that drifts down there is drawn underneath it and
-                    // cannot be seen - which is exactly what happened when this
-                    // button was first built.
-                    CHECK(corners[0].x * 2 >= client.right);
-                    CHECK(corners[1].y * 3 <= client.bottom);
-                }
+            // ... and the pass ladder, the per-pass door and the two one-click
+            // looks are not: they moved to a page of their own, reached through
+            // one door beside the RenoDX one. A copy left here would be a second
+            // editor disagreeing with the page.
+            CHECK(GetDlgItem(dialog, IDC_NS_PASSES) == nullptr);
+            CHECK(GetDlgItem(dialog, IDC_NS_MZ_PASSES) == nullptr);
+            CHECK(GetDlgItem(dialog, IDC_NS_MZ_PASS2_PRESET) == nullptr);
+            CHECK(GetDlgItem(dialog, IDC_NS_MZ_PASS3_PRESET) == nullptr);
+            // The door that replaced them: inside the client rect, tall enough
+            // to read, in the right column's upper half. The panel's note is a
+            // full-width static lower down, so a control that drifts into that
+            // band is drawn underneath it and cannot be seen.
+            const HWND door = GetDlgItem(dialog, IDC_NS_MZ_PASSES_SETTINGS);
+            CHECK(door != nullptr);
+            if (door) {
+                RECT body{};
+                CHECK(GetWindowRect(door, &body) != FALSE);
+                POINT corners[2] = {{body.left, body.top}, {body.right, body.bottom}};
+                MapWindowPoints(nullptr, dialog, corners, 2);
+                RECT client{};
+                CHECK(GetClientRect(dialog, &client) != FALSE);
+                CHECK(corners[0].x >= 0);
+                CHECK(corners[0].y >= 0);
+                CHECK(corners[1].x <= client.right);
+                CHECK(corners[1].y <= client.bottom);
+                CHECK(corners[1].y - corners[0].y >= 20);
+                CHECK(corners[0].x * 2 >= client.right);
+                CHECK(corners[1].y * 3 <= client.bottom);
+                if (!shots.empty()) SaveWindowShot(dialog, shots / L"neural-panel-mochizuki.png");
             }
-            // The door follows the ladder: one pass has no later pass to
-            // configure, so it is hidden rather than disabled, and two passes
-            // bring it back. Three passes open the second column too.
-            {
-                app.m_neuralSettings.passes = 1;
-                app.SyncNeuralSettingControls(dialog);
-                CHECK(!IsWindowVisible(GetDlgItem(dialog, IDC_NS_MZ_PASSES)));
-                app.m_neuralSettings.passes = 2;
-                app.SyncNeuralSettingControls(dialog);
-                CHECK(IsWindowVisible(GetDlgItem(dialog, IDC_NS_MZ_PASSES)));
-                if (!shots.empty())
-                    SaveWindowShot(dialog, shots / L"neural-panel-two-passes.png");
-            }
-            // And the dialog itself is built for that ladder: two passes give
-            // one column, three give the second one. A column for a pass the
-            // render does not run is a control that edits nothing.
-            {
-                app.m_neuralSettings.passes = 2;
-                app.ShowMochizukiPassSettings();
-                CHECK(app.m_passWnd != nullptr);
-                if (app.m_passWnd) {
-                    CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P2_INTENSITY) != nullptr);
-                    CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P3_INTENSITY) == nullptr);
-                    // One column is a narrow dialog: 560x430 at 100%. The
-                    // ratio is checked rather than the pixels so a scaled
-                    // display does not fail the test.
-                    RECT client{};
-                    CHECK(GetClientRect(app.m_passWnd, &client) != FALSE);
-                    CHECK(client.right * 2 < client.bottom * 3);
-                    if (!shots.empty()) SaveWindowShot(app.m_passWnd, shots / L"pass-two.png");
-                    DestroyWindow(app.m_passWnd);
-                }
-                app.m_neuralSettings.passes = 3;
-                app.ShowMochizukiPassSettings();
-                CHECK(app.m_passWnd != nullptr);
-                if (app.m_passWnd) {
-                    CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P2_INTENSITY) != nullptr);
-                    CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P3_INTENSITY) != nullptr);
-                    RECT client{};
-                    CHECK(GetClientRect(app.m_passWnd, &client) != FALSE);
-                    CHECK(client.right > client.bottom * 2);
-                    if (!shots.empty()) SaveWindowShot(app.m_passWnd, shots / L"pass-three.png");
-                    DestroyWindow(app.m_passWnd);
-                }
-                // The ladder can move while the dialog is up. Whichever way it
-                // goes, the open window must not keep a column for a pass the
-                // render stopped running, nor hide one it started: it closes,
-                // and the next click rebuilds it for the new count. Leaving it
-                // up was a real bug - three passes opened a two-pass window and
-                // showed one setting where there were two.
-                app.m_neuralSettings.passes = 2;
-                app.ShowMochizukiPassSettings();
-                CHECK(app.m_passWnd != nullptr);
-                app.m_neuralSettings.passes = 3;
-                app.SyncNeuralSettingControls(dialog);
-                CHECK(app.m_passWnd == nullptr);
-                CHECK(IsWindowVisible(GetDlgItem(dialog, IDC_NS_MZ_PASSES)));
-                app.ShowMochizukiPassSettings();
-                CHECK(app.m_passWnd != nullptr);
-                if (app.m_passWnd) {
-                    CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P3_INTENSITY) != nullptr);
-                    DestroyWindow(app.m_passWnd);
-                }
-                // And back down: three columns close, two stay hidden at one.
-                app.m_neuralSettings.passes = 1;
-                app.SyncNeuralSettingControls(dialog);
-                CHECK(!IsWindowVisible(GetDlgItem(dialog, IDC_NS_MZ_PASSES)));
-                app.m_neuralSettings.passes = 2;
-                app.SyncNeuralSettingControls(dialog);
-            }
-            // The panel's own path, not a value set behind its back: pick each
-            // rung in the combo and let the dialog read it back. A three-item
-            // list read as the four-item lmxxf ladder stores count-1, which is
-            // how "3 passes" opened a one-column dialog: the dropdown said
-            // three, the setting said two, and the door believed the setting.
-            {
-                const HWND ladder = GetDlgItem(dialog, IDC_NS_PASSES);
+            // One click on the door opens the page, carrying the controls the
+            // panel gave up and its own Reset / Apply / Close footer.
+            if (door)
+                SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_MZ_PASSES_SETTINGS, BN_CLICKED),
+                             reinterpret_cast<LPARAM>(door));
+            CHECK(app.m_passesPageWnd != nullptr);
+            const HWND page = app.m_passesPageWnd;
+            if (page) {
+                const HWND ladder = GetDlgItem(page, IDC_NS_PASSES);
                 CHECK(ladder != nullptr);
+                CHECK(GetDlgItem(page, IDC_NS_MZ_PASSES) != nullptr);
+                CHECK(GetDlgItem(page, IDC_NS_MZ_PASS2_PRESET) != nullptr);
+                CHECK(GetDlgItem(page, IDC_NS_MZ_PASS3_PRESET) != nullptr);
+                CHECK(GetDlgItem(page, IDC_MZP_RESET) != nullptr);
+                CHECK(GetDlgItem(page, IDC_MZP_APPLY) != nullptr);
+                CHECK(GetDlgItem(page, IDC_MZP_CLOSE) != nullptr);
+                // Three passes, not four: the Small rung belongs to lmxxf, and a
+                // Mochizuki session handed it would run the Original at one pass
+                // while the page said otherwise.
+                if (ladder) CHECK_EQ(int(SendMessageW(ladder, CB_GETCOUNT, 0, 0)), 3);
+                // Every control on the page sits inside its client, tall enough
+                // to read: a button pushed past the right edge is not a door.
+                {
+                    RECT client{};
+                    CHECK(GetClientRect(page, &client) != FALSE);
+                    for (HWND button : {GetDlgItem(page, IDC_NS_PASSES),
+                                        GetDlgItem(page, IDC_NS_MZ_PASSES),
+                                        GetDlgItem(page, IDC_NS_MZ_PASS2_PRESET),
+                                        GetDlgItem(page, IDC_NS_MZ_PASS3_PRESET),
+                                        GetDlgItem(page, IDC_MZP_RESET),
+                                        GetDlgItem(page, IDC_MZP_APPLY),
+                                        GetDlgItem(page, IDC_MZP_CLOSE)}) {
+                        if (!button) continue;
+                        RECT body{};
+                        CHECK(GetWindowRect(button, &body) != FALSE);
+                        POINT corners[2] = {{body.left, body.top}, {body.right, body.bottom}};
+                        MapWindowPoints(nullptr, page, corners, 2);
+                        CHECK(corners[0].x >= 0);
+                        CHECK(corners[0].y >= 0);
+                        CHECK(corners[1].x <= client.right);
+                        CHECK(corners[1].y <= client.bottom);
+                        CHECK(corners[1].y - corners[0].y >= 20);
+                    }
+                    if (!shots.empty()) SaveWindowShot(page, shots / L"mochizuki-passes-page.png");
+                }
+                // The per-pass door follows the ladder: one pass has no later
+                // pass to configure, so it is hidden rather than disabled, and
+                // two passes bring it back.
+                {
+                    app.m_neuralSettings.passes = 1;
+                    app.SyncNeuralSettingControls(dialog);
+                    CHECK(!IsWindowVisible(GetDlgItem(page, IDC_NS_MZ_PASSES)));
+                    app.m_neuralSettings.passes = 2;
+                    app.SyncNeuralSettingControls(dialog);
+                    CHECK(IsWindowVisible(GetDlgItem(page, IDC_NS_MZ_PASSES)));
+                    // Two passes bring the per-pass door back beside the
+                    // ladder; keep a shot of the page with it showing.
+                    if (!shots.empty())
+                        SaveWindowShot(page, shots / L"mochizuki-passes-page-two.png");
+                }
+                // The per-pass dialog itself is built for that ladder: two
+                // passes give one column, three give the second one. A column
+                // for a pass the render does not run is a control that edits
+                // nothing.
+                {
+                    app.m_neuralSettings.passes = 2;
+                    app.ShowMochizukiPassSettings();
+                    CHECK(app.m_passWnd != nullptr);
+                    if (app.m_passWnd) {
+                        CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P2_INTENSITY) != nullptr);
+                        CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P3_INTENSITY) == nullptr);
+                        // One column is a narrow dialog: 560x430 at 100%. The
+                        // ratio is checked rather than the pixels so a scaled
+                        // display does not fail the test.
+                        RECT client{};
+                        CHECK(GetClientRect(app.m_passWnd, &client) != FALSE);
+                        CHECK(client.right * 2 < client.bottom * 3);
+                        if (!shots.empty()) SaveWindowShot(app.m_passWnd, shots / L"pass-two.png");
+                        DestroyWindow(app.m_passWnd);
+                    }
+                    app.m_neuralSettings.passes = 3;
+                    app.ShowMochizukiPassSettings();
+                    CHECK(app.m_passWnd != nullptr);
+                    if (app.m_passWnd) {
+                        CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P2_INTENSITY) != nullptr);
+                        CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P3_INTENSITY) != nullptr);
+                        RECT client{};
+                        CHECK(GetClientRect(app.m_passWnd, &client) != FALSE);
+                        CHECK(client.right > client.bottom * 2);
+                        if (!shots.empty()) SaveWindowShot(app.m_passWnd, shots / L"pass-three.png");
+                        DestroyWindow(app.m_passWnd);
+                    }
+                    // The ladder can move while the dialog is up. Whichever way
+                    // it goes, the open window must not keep a column for a pass
+                    // the render stopped running, nor hide one it started: it
+                    // closes, and the next click rebuilds it for the new count.
+                    app.m_neuralSettings.passes = 2;
+                    app.ShowMochizukiPassSettings();
+                    CHECK(app.m_passWnd != nullptr);
+                    app.m_neuralSettings.passes = 3;
+                    app.SyncNeuralSettingControls(dialog);
+                    CHECK(app.m_passWnd == nullptr);
+                    CHECK(IsWindowVisible(GetDlgItem(page, IDC_NS_MZ_PASSES)));
+                    app.ShowMochizukiPassSettings();
+                    CHECK(app.m_passWnd != nullptr);
+                    if (app.m_passWnd) {
+                        CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P3_INTENSITY) != nullptr);
+                        DestroyWindow(app.m_passWnd);
+                    }
+                    // Down to one pass: the door hides and an open per-pass
+                    // window closes too - there is no later pass left to edit.
+                    app.m_neuralSettings.passes = 2;
+                    app.ShowMochizukiPassSettings();
+                    CHECK(app.m_passWnd != nullptr);
+                    app.m_neuralSettings.passes = 1;
+                    app.SyncNeuralSettingControls(dialog);
+                    CHECK(app.m_passWnd == nullptr);
+                    CHECK(!IsWindowVisible(GetDlgItem(page, IDC_NS_MZ_PASSES)));
+                    app.m_neuralSettings.passes = 2;
+                    app.SyncNeuralSettingControls(dialog);
+                }
+                // The page's own path, not a value set behind its back: pick
+                // each rung in the page's combo and let the page read it back.
+                // A three-item list read as the four-item lmxxf ladder stores
+                // count-1, which is how "3 passes" once opened a one-column
+                // dialog: the dropdown said three, the setting said two.
                 if (ladder) {
                     const auto pick = [&](int index) {
                         SendMessageW(ladder, CB_SETCURSEL, WPARAM(index), 0);
-                        SendMessageW(dialog, WM_COMMAND,
+                        SendMessageW(page, WM_COMMAND,
                                      MAKEWPARAM(IDC_NS_PASSES, CBN_SELCHANGE),
                                      reinterpret_cast<LPARAM>(ladder));
                     };
                     pick(0);
                     CHECK(app.m_neuralSettings.passes == 1);
-                    CHECK(!IsWindowVisible(GetDlgItem(dialog, IDC_NS_MZ_PASSES)));
+                    CHECK(!IsWindowVisible(GetDlgItem(page, IDC_NS_MZ_PASSES)));
                     pick(1);
                     CHECK(app.m_neuralSettings.passes == 2);
-                    CHECK(IsWindowVisible(GetDlgItem(dialog, IDC_NS_MZ_PASSES)));
+                    CHECK(IsWindowVisible(GetDlgItem(page, IDC_NS_MZ_PASSES)));
                     pick(2);
                     CHECK(app.m_neuralSettings.passes == 3);
-                    CHECK(IsWindowVisible(GetDlgItem(dialog, IDC_NS_MZ_PASSES)));
-                    // And the door opened from the panel, at that count, has
+                    CHECK(IsWindowVisible(GetDlgItem(page, IDC_NS_MZ_PASSES)));
+                    // And the door opened from the page, at that count, has
                     // both columns - the end of the path a person takes.
-                    SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_MZ_PASSES, BN_CLICKED),
-                                 reinterpret_cast<LPARAM>(GetDlgItem(dialog, IDC_NS_MZ_PASSES)));
+                    SendMessageW(page, WM_COMMAND, MAKEWPARAM(IDC_NS_MZ_PASSES, BN_CLICKED),
+                                 reinterpret_cast<LPARAM>(GetDlgItem(page, IDC_NS_MZ_PASSES)));
                     CHECK(app.m_passWnd != nullptr);
                     if (app.m_passWnd) {
                         CHECK(GetDlgItem(app.m_passWnd, IDC_PP_P3_INTENSITY) != nullptr);
                         if (!shots.empty())
-                            SaveWindowShot(app.m_passWnd, shots / L"pass-three-from-panel.png");
+                            SaveWindowShot(app.m_passWnd, shots / L"pass-three-from-page.png");
                         DestroyWindow(app.m_passWnd);
                     }
                     pick(1);
                     CHECK(app.m_neuralSettings.passes == 2);
                 }
-            }
-            // Two one-click presets for the later passes: each writes the whole
-            // look and moves the ladder, so the pass it configures actually runs.
-            {
-                const HWND pass2 = GetDlgItem(dialog, IDC_NS_MZ_PASS2_PRESET);
-                const HWND pass3 = GetDlgItem(dialog, IDC_NS_MZ_PASS3_PRESET);
-                CHECK(pass2 != nullptr);
-                CHECK(pass3 != nullptr);
-                RECT client{};
-                CHECK(GetClientRect(dialog, &client) != FALSE);
-                for (HWND button : {pass2, pass3}) {
-                    if (!button) continue;
-                    RECT body{};
-                    CHECK(GetWindowRect(button, &body) != FALSE);
-                    POINT corners[2] = {{body.left, body.top}, {body.right, body.bottom}};
-                    MapWindowPoints(nullptr, dialog, corners, 2);
-                    CHECK(corners[1].x <= client.right);
-                    CHECK(corners[1].y <= client.bottom);
-                    CHECK(corners[1].y - corners[0].y >= 20);
+                // Two one-click presets for the later passes: each writes the
+                // whole look and moves the ladder, so the pass it configures
+                // actually runs.
+                {
+                    const HWND pass2 = GetDlgItem(page, IDC_NS_MZ_PASS2_PRESET);
+                    const HWND pass3 = GetDlgItem(page, IDC_NS_MZ_PASS3_PRESET);
+                    app.m_neuralSettings.passes = 2;
+                    app.SyncNeuralSettingControls(dialog);
+                    SendMessageW(page, WM_COMMAND, MAKEWPARAM(IDC_NS_MZ_PASS3_PRESET, BN_CLICKED),
+                                 reinterpret_cast<LPARAM>(pass3));
+                    CHECK(app.m_neuralSettings.passes == 3);
+                    CHECK(!app.m_mochizuki.pass3.followPass1);
+                    CHECK(std::abs(app.m_mochizuki.pass3.intensity - 0.50f) < 0.001f);
+                    CHECK(app.m_mochizuki.pass3.style == 0);
+                    CHECK(std::abs(app.m_mochizuki.pass3.localTone) < 0.001f);
+                    if (ladder) CHECK_EQ(int(SendMessageW(ladder, CB_GETCURSEL, 0, 0)), 2);
+                    SendMessageW(page, WM_COMMAND, MAKEWPARAM(IDC_NS_MZ_PASS2_PRESET, BN_CLICKED),
+                                 reinterpret_cast<LPARAM>(pass2));
+                    CHECK(!app.m_mochizuki.pass2.followPass1);
+                    CHECK(std::abs(app.m_mochizuki.pass2.intensity - 1.00f) < 0.001f);
+                    CHECK(app.m_mochizuki.pass2.style == 0);
+                    // Reset on the page puts both later passes back to "follow
+                    // pass 1" and the ladder back to the runtime's default of
+                    // two. It is not a third one-click look.
+                    SendMessageW(page, WM_COMMAND, MAKEWPARAM(IDC_MZP_RESET, BN_CLICKED),
+                                 reinterpret_cast<LPARAM>(GetDlgItem(page, IDC_MZP_RESET)));
+                    CHECK(app.m_mochizuki.pass2.followPass1);
+                    CHECK(app.m_mochizuki.pass3.followPass1);
+                    CHECK(std::abs(app.m_mochizuki.pass3.intensity - 1.00f) < 0.001f);
+                    CHECK(app.m_neuralSettings.passes == 2);
+                    if (ladder) CHECK_EQ(int(SendMessageW(ladder, CB_GETCURSEL, 0, 0)), 1);
                 }
-                app.m_neuralSettings.passes = 2;
-                SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_MZ_PASS3_PRESET, BN_CLICKED),
-                             reinterpret_cast<LPARAM>(pass3));
-                CHECK(app.m_neuralSettings.passes == 3);
-                CHECK(!app.m_mochizuki.pass3.followPass1);
-                CHECK(std::abs(app.m_mochizuki.pass3.intensity - 0.50f) < 0.001f);
-                CHECK(app.m_mochizuki.pass3.style == 0);
-                CHECK(std::abs(app.m_mochizuki.pass3.localTone) < 0.001f);
-                SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_MZ_PASS2_PRESET, BN_CLICKED),
-                             reinterpret_cast<LPARAM>(pass2));
-                CHECK(!app.m_mochizuki.pass2.followPass1);
-                CHECK(std::abs(app.m_mochizuki.pass2.intensity - 1.00f) < 0.001f);
-                CHECK(app.m_mochizuki.pass2.style == 0);
-                // Reset puts both later passes back to "follow pass 1" and takes
-                // the ladder with it: a reset that leaves a pass look behind is a
-                // reset the panel contradicts.
+                // The RenoDX route greys the panel's door and every control on
+                // the page, and the page's ladder reads one pass while it is on:
+                // that route runs the network once whatever the ladder says.
+                {
+                    const HWND pass3 = GetDlgItem(page, IDC_NS_MZ_PASS3_PRESET);
+                    app.m_neuralSettings.passes = 2;
+                    app.m_neuralSettings.route = 1;
+                    app.SyncNeuralSettingControls(dialog);
+                    CHECK(door && IsWindowEnabled(door) == FALSE);
+                    CHECK(ladder && IsWindowEnabled(ladder) == FALSE);
+                    CHECK(IsWindowEnabled(GetDlgItem(page, IDC_NS_MZ_PASS3_PRESET)) == FALSE);
+                    CHECK(!IsWindowVisible(GetDlgItem(page, IDC_NS_MZ_PASSES)));
+                    if (ladder) CHECK_EQ(int(SendMessageW(ladder, CB_GETCURSEL, 0, 0)), 0);
+                    // A click that reaches the preset handler anyway is refused:
+                    // a look for later passes the route never runs must not be
+                    // written over the saved one.
+                    SendMessageW(page, WM_COMMAND, MAKEWPARAM(IDC_NS_MZ_PASS3_PRESET, BN_CLICKED),
+                                 reinterpret_cast<LPARAM>(pass3));
+                    CHECK(app.m_mochizuki.pass3.followPass1);
+                    CHECK(app.m_neuralSettings.route == 1);
+                    app.m_neuralSettings.route = 0;
+                    app.SyncNeuralSettingControls(dialog);
+                    CHECK(door && IsWindowEnabled(door) != FALSE);
+                    CHECK(ladder && IsWindowEnabled(ladder) != FALSE);
+                    if (ladder) CHECK_EQ(int(SendMessageW(ladder, CB_GETCURSEL, 0, 0)), 1);
+                    CHECK(IsWindowVisible(GetDlgItem(page, IDC_NS_MZ_PASSES)));
+                }
+                // The panel's Reset still clears what the page edits: both later
+                // passes back to "follow pass 1", the ladder back to the
+                // runtime's default of two, and the page follows.
+                app.m_neuralSettings.passes = 3;
+                app.m_mochizuki.pass2.followPass1 = false;
+                app.m_mochizuki.pass2.intensity = 0.8f;
+                app.SyncNeuralSettingControls(dialog);
                 SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDC_NS_RESET, BN_CLICKED),
                              reinterpret_cast<LPARAM>(GetDlgItem(dialog, IDC_NS_RESET)));
                 CHECK(app.m_mochizuki.pass2.followPass1);
-                // Plain reset: both later passes back to "follow pass 1", and the
-                // ladder back to the runtime's default of two.
                 CHECK(app.m_mochizuki.pass3.followPass1);
-                CHECK(std::abs(app.m_mochizuki.pass3.intensity - 1.00f) < 0.001f);
                 CHECK(app.m_neuralSettings.passes == 2);
-                app.m_neuralSettings.passes = 2;
+                if (ladder) CHECK_EQ(int(SendMessageW(ladder, CB_GETCURSEL, 0, 0)), 1);
+                DestroyWindow(page);
+                CHECK(app.m_passesPageWnd == nullptr);
             }
             // ... and lmxxf's own are not.
             CHECK(GetDlgItem(dialog, IDC_NS_SKIN_PROTECT) == nullptr);
             CHECK(GetDlgItem(dialog, IDC_NS_CHAINED) == nullptr);
             CHECK(GetDlgItem(dialog, IDC_NS_MP_SKIP) == nullptr);
-            // Three passes, not four: the Small rung belongs to lmxxf, and a
-            // Mochizuki session handed it would run the Original at one pass
-            // while the panel said otherwise.
-            CHECK_EQ(int(SendMessageW(GetDlgItem(dialog, IDC_NS_PASSES), CB_GETCOUNT, 0, 0)), 3);
             // The runtime's own defaults are what the panel shows, and moving
             // one of its controls moves that runtime's own value.
             CHECK(std::abs(app.m_mochizuki.maxRatio - 2.0f) < 0.001f);

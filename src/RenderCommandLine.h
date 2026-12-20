@@ -409,8 +409,15 @@ inline Parsed Parse(std::span<const std::wstring> userArguments)
             }
             return neural_presets::kPresetCount;
         }();
-        if (found == neural_presets::kPresetCount)
-            return bad(L"--preset takes standard, detail-only, gentle or strong.");
+        if (found == neural_presets::kPresetCount) {
+            std::wstring names;
+            for (size_t index = 0; index < neural_presets::kPresetCount; ++index) {
+                if (index) names += index + 1 == neural_presets::kPresetCount ? L" or " : L", ";
+                const std::string_view name = neural_presets::kPresets[index].name;
+                names.append(name.begin(), name.end());
+            }
+            return bad(L"--preset takes " + names + L".");
+        }
         command.preset = found;
     }
     if (seenHeight && !selection.upscale) return bad(L"--height needs the sr stage.");
@@ -478,7 +485,9 @@ inline std::wstring Usage()
         L"  --height N         Output height for sr: 1080, 1440 or 2160. Default: 1440.\n"
         L"  --multiplier N     Output frames per source frame for fg: 2 to 5, as far as\n"
         L"                     this GPU admits. Default: 2.\n"
-        L"  --preset NAME      Neural look for nr: standard, detail-only, gentle or strong.\n"
+        L"  --preset NAME      Neural look for nr: standard, detail-only, gentle, strong,\n"
+        L"                     rdx-01 or rdx-03 (the AMD Mochizuki RenoDX presets; they\n"
+        L"                     also turn the route on and set the RenoDX layer).\n"
         L"                     Default: the Neural settings saved by the player.\n"
         L"  --passes N         Neural passes for nr, 1 to 4, stacked by the add-on; each\n"
         L"                     costs one more model evaluation per frame. Default: the\n"
